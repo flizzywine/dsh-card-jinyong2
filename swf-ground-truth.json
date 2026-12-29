@@ -1,0 +1,284 @@
+{
+  "version": 1,
+  "source": "/Users/cf/Downloads/金庸群侠传2.swf",
+  "description": "《金庸群侠传2·白盒江湖MVP》原作 SWF 分支真值表：用于打包前自动校验剧情注入可达性、选项完整性、对白锚点与分支隔离。",
+  "timelineSteps": [
+    {
+      "id": "step1_prologue_tiger",
+      "name": "第1轮·荒林遇虎（序章开局）",
+      "patch": {},
+      "expectPlot": "[dsht-plot] 阶段一·荒林遇虎与高僧救母",
+      "expectUi": "prologue_fight_tiger",
+      "expectUiOptionCount": 1
+    },
+    {
+      "id": "step2_prologue_done",
+      "name": "第2轮结束·序章终（准备进衡阳城）",
+      "patch": {
+        "位置.当前地点": "衡阳城郊·自家茅屋",
+        "位置.区域类型": "城镇安全区",
+        "剧情.序幕救母": "已完成"
+      },
+      "expectPlot": null,
+      "expectUi": "enter_hengyang",
+      "expectUiOptionCount": 1
+    },
+    {
+      "id": "step3_hengyang_street_tbg",
+      "name": "第3轮·初入衡阳城长街遇田伯光（原版两选项）",
+      "patch": {
+        "位置.当前地点": "衡阳城·长街",
+        "位置.区域类型": "城镇安全区",
+        "剧情.序幕救母": "已完成",
+        "剧情.田伯光风波": "未触发"
+      },
+      "expectPlot": "[dsht-plot] 阶段二·衡阳街头田伯光风波（分支埋点）",
+      "expectUi": "tbg_choice",
+      "expectUiOptionCount": 2,
+      "expectUiKeywords": [
+        "挺身而出",
+        "保命要紧"
+      ]
+    },
+    {
+      "id": "step4_street_defeat_inn1f",
+      "name": "第4轮·街头战败留丝血入客栈一楼（必须注入原作战败走向）",
+      "patch": {
+        "位置.当前地点": "衡阳·客栈",
+        "位置.区域类型": "城镇安全区",
+        "侠客.气血": 1,
+        "剧情.序幕救母": "已完成",
+        "剧情.田伯光风波": "街头初败"
+      },
+      "expectPlot": "[dsht-plot] 阶段二·街头战败留丝血（原作走向）",
+      "expectUi": null
+    },
+    {
+      "id": "step5_inn_2f_choice",
+      "name": "第5轮·登上客栈二楼（原版二段剧情+正邪结拜两选项）",
+      "patch": {
+        "位置.当前地点": "衡阳·客栈二楼",
+        "位置.区域类型": "城镇安全区",
+        "剧情.序幕救母": "已完成",
+        "剧情.田伯光风波": "街头初败"
+      },
+      "expectPlot": "[dsht-plot] 阶段二·客栈二楼重逢（正邪结拜分岔）",
+      "expectUi": "tbg_2f_choice",
+      "expectUiOptionCount": 2,
+      "expectUiKeywords": [
+        "廉耻",
+        "一拜"
+      ],
+      "expectEntities": [
+        "田伯光",
+        "仪琳"
+      ]
+    },
+    {
+      "id": "step6_jinpen_invite",
+      "name": "阶段三·声望达20自动触发金盆洗手帖",
+      "patch": {
+        "位置.当前地点": "衡阳·客栈",
+        "侠客.声望": 20,
+        "剧情.序幕救母": "已完成",
+        "剧情.田伯光风波": "正派救人",
+        "剧情.金盆洗手帖": "未触发"
+      },
+      "expectPlot": "[dsht-plot] 阶段三·声望达标获金盆洗手帖（数值门控）"
+    },
+    {
+      "id": "step7a_liufu_feibin_arrive",
+      "name": "剧情·刘府1.费彬出现（f536-f547）",
+      "patch": {
+        "位置.当前地点": "衡阳·刘正风府邸",
+        "侠客.声望": 20,
+        "剧情.序幕救母": "已完成",
+        "剧情.田伯光风波": "正派救人",
+        "剧情.金盆洗手帖": "已获得",
+        "剧情.刘府金盆洗手": "未触发"
+      },
+      "expectPlot": "[dsht-plot] 刘府·1.费彬出现",
+      "expectEntities": [
+        "刘正风",
+        "费彬",
+        "衡山弟子",
+        "江湖群豪"
+      ]
+    },
+    {
+      "id": "step7b_liufu_escape",
+      "name": "剧情·刘府2.费彬已出→刘正风逃跑前沿（f548-f595）",
+      "patch": {
+        "位置.当前地点": "衡阳·刘正风府邸",
+        "侠客.声望": 20,
+        "剧情.序幕救母": "已完成",
+        "剧情.田伯光风波": "正派救人",
+        "剧情.金盆洗手帖": "已获得",
+        "剧情.刘府金盆洗手": "进行中"
+      },
+      "expectPlot": "[dsht-plot] 刘府·2.刘正风逃跑",
+      "expectEntities": [
+        "刘正风",
+        "费彬",
+        "衡山弟子",
+        "江湖群豪"
+      ]
+    },
+    {
+      "id": "step7c_liufu_chase_choice",
+      "name": "剧情·刘府2后·黑血神针救人抉择（f595）",
+      "patch": {
+        "位置.当前地点": "衡阳·刘正风府邸",
+        "侠客.声望": 20,
+        "剧情.序幕救母": "已完成",
+        "剧情.田伯光风波": "正派救人",
+        "剧情.金盆洗手帖": "已获得",
+        "剧情.刘府金盆洗手": "大厅生变"
+      },
+      "expectUi": "liufu_chase_choice",
+      "expectUiOptionCount": 2,
+      "expectUiKeywords": [
+        "看个究竟",
+        "不摊浑水"
+      ],
+      "expectEntities": [
+        "费彬",
+        "衡山弟子",
+        "江湖群豪"
+      ],
+      "forbidEntities": [
+        "刘正风"
+      ]
+    },
+    {
+      "id": "step7d_liufu_chase_forest",
+      "name": "剧情·刘府3B.主角追上去遇曲刘合奏与费彬（f691-f1942）",
+      "patch": {
+        "位置.当前地点": "衡阳城郊·荒林",
+        "侠客.声望": 20,
+        "剧情.序幕救母": "已完成",
+        "剧情.田伯光风波": "正派救人",
+        "剧情.金盆洗手帖": "已获得",
+        "剧情.刘府金盆洗手": "大厅生变"
+      },
+      "expectPlot": "[dsht-plot] 刘府·3B.主角追上去"
+    },
+    {
+      "id": "step7e_liufu_feibin_battle",
+      "name": "剧情·刘府4.密林迎战费彬抉择（f1942-f2003）",
+      "patch": {
+        "位置.当前地点": "衡阳城郊·荒林",
+        "侠客.声望": 20,
+        "剧情.序幕救母": "已完成",
+        "剧情.田伯光风波": "正派救人",
+        "剧情.金盆洗手帖": "已获得",
+        "剧情.刘府金盆洗手": "密林遇费彬"
+      },
+      "expectPlot": "[dsht-plot] 刘府·4.迎战费彬",
+      "expectUi": "feibin_choice",
+      "expectUiOptionCount": 2,
+      "expectUiKeywords": [
+        "出声制止",
+        "暗中观望"
+      ],
+      "expectEntities": [
+        "费彬",
+        "刘正风"
+      ],
+      "forbidEntities": [
+        "吊睛猛虎",
+        "黑风山贼"
+      ]
+    },
+    {
+      "id": "step7f_liufu_music_score",
+      "name": "剧情·刘府5.曲刘临终授谱（f2009-f2018）",
+      "patch": {
+        "位置.当前地点": "衡阳城郊·荒林",
+        "侠客.声望": 20,
+        "剧情.序幕救母": "已完成",
+        "剧情.田伯光风波": "正派救人",
+        "剧情.金盆洗手帖": "已获得",
+        "剧情.刘府金盆洗手": "密林遇费彬",
+        "剧情.liufu_feibin_battle": true
+      },
+      "expectPlot": "[dsht-plot] 刘府·5.曲刘授谱"
+    }
+  ],
+  "swfDialogueChecks": [
+    {
+      "entry": "[dsht-plot] 阶段二·衡阳街头田伯光风波（分支埋点）",
+      "mustContain": [
+        "不想死的滚到一边去",
+        "原来也是熊包一个"
+      ]
+    },
+    {
+      "entry": "[dsht-plot] 阶段二·街头战败留丝血（原作走向）",
+      "mustContain": [
+        "这就是你强做出头鸟的下场",
+        "一雪今日之耻",
+        "刘三爷『金盆洗手』期间，本店食宿一律免费",
+        "定逸师太",
+        "令狐冲"
+      ]
+    },
+    {
+      "entry": "[dsht-plot] 阶段二·客栈二楼重逢（正邪结拜分岔）",
+      "mustContain": [
+        "到底还是被田伯光捉住了",
+        "重色轻友，岂是我辈所为",
+        "没有泰山派道长出场",
+        "竟然和田伯光这个淫贼厮混在一起"
+      ]
+    },
+    {
+      "entry": "[dsht-plot] 刘府·1.费彬出现",
+      "mustContain": [
+        "奉五岳剑派左盟主旗令",
+        "尽诛刘正风全家"
+      ]
+    },
+    {
+      "entry": "[dsht-plot] 刘府·2.刘正风逃跑",
+      "mustContain": [
+        "黑血神针",
+        "他们似乎向密林方向去了"
+      ]
+    },
+    {
+      "entry": "[dsht-plot] 刘府·3B.主角追上去",
+      "mustContain": [
+        "人生于世，夫复何恨",
+        "衡山派的叛徒原来躲在这里"
+      ]
+    },
+    {
+      "entry": "[dsht-plot] 刘府·4.迎战费彬",
+      "mustContain": [
+        "莫大先生",
+        "左盟主会为我报仇"
+      ]
+    },
+    {
+      "entry": "[dsht-plot] 刘府·5.曲刘授谱",
+      "mustContain": [
+        "笑傲江湖曲谱",
+        "死也瞑目了"
+      ]
+    }
+  ],
+  "antiHallucinationRules": [
+    {
+      "entry": "[dsht-map] 衡阳·客栈",
+      "headerMustNotContain": [
+        "npc: 令狐冲",
+        "npc: 仪琳"
+      ],
+      "mustNotContain": [
+        "令狐冲常在二楼靠窗独饮",
+        "回雁客栈"
+      ]
+    }
+  ]
+}
