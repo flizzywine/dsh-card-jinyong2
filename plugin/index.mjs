@@ -2114,17 +2114,26 @@ export function apply(ctx) {
     await tavern.publishState({ gameId, name: 'jy-state', data: { statData: fresh } }).catch(() => {})
   })
 
-  tavern.handle('dsh-card-jinyong2-mvp/get-turn-activity', async ({ gameId, turn } = {}) => {
+  tavern.handle('dsh-card-jinyong2-mvp/get-turn-activity', async ({ gameId, turn, latest } = {}) => {
     if (!await isOwnGame(gameId) || !turn) return { activity: null, uiPanel: null, mapData: null }
     const reqTurn = Number(turn)
     const ts = await tavern.getTurnState({ gameId }).catch(() => null)
     const latestTurn = Number(ts?.turn) || 1
     const rec = await tavern.readTurnData({ gameId, turn: reqTurn }).catch(() => null)
-    const activity = rec && Number(rec.turn) === reqTurn && rec.data?.activity ? rec.data.activity : null
+    let activity = rec && Number(rec.turn) === reqTurn && rec.data?.activity ? rec.data.activity : null
+    const scratch = turnScratch.get(gameId)
+    // 正文写完立刻出智能 UI，不等后台 MVU 结算完成：
+    // - 仅当处于 in_turn 且请求的是旧楼层（reqTurn <= scratch.baseTurn）时拦截，避免新状态闪现到旧楼层；
+    // - 对刚写完正文的新楼层（reqTurn > scratch.baseTurn，或非 in_turn 且为最新楼层），立即用当前最新工作态 statData 派生 uiPanel 与 mapData；
+    // - 后台结算完成后 onTurnSettled 会再推送一次 jy-turn-ui，若有位置/剧情变化则无缝刷新。
+    const isOldFloorDuringInTurn = Boolean(scratch?.phase === 'in_turn' && reqTurn <= (Number(scratch.baseTurn) || 0))
+    const isCurrentLatestFloor = reqTurn === latestTurn || (latest === true && reqTurn >= latestTurn)
     let uiPanel = null
     let mapData = null
-    // 仅在稳定态（非 in_turn）且为当前最新轮时派生行动抉择卡与在场场景地图
-    if (reqTurn === latestTurn && !isGameInTurn(gameId)) {
+    if (isCurrentLatestFloor && !isOldFloorDuringInTurn) {
+      if (!activity && recentActivityByGame.has(gameId) && reqTurn > (Number(scratch?.baseTurn) || 0)) {
+        activity = recentActivityByGame.get(gameId)
+      }
       const stat = await readWorkingStatData(gameId)
       const [matched, mapInfo] = await Promise.all([
         matchUiPanelForState(gameId, stat, reqTurn),

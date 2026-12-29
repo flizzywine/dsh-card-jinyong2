@@ -1668,8 +1668,9 @@ window.__ModuleLoader__.load({
           return
         }
         if (latest === myTurn && (settled || greeting || myTurn === 1) && !streaming) {
-          ui.callHost('dsh-card-jinyong2-mvp/get-turn-activity', { gameId, turn: myTurn }).then(r => {
+          ui.callHost('dsh-card-jinyong2-mvp/get-turn-activity', { gameId, turn: myTurn, latest: true }).then(r => {
             if (cancelled || latestTurnRef.current > myTurn) return
+            if (r?.activity && !greeting) setSettledAct(r.activity)
             setUiPanel(r?.uiPanel || null)
             setSceneMap(r?.mapData || null)
           }).catch(() => {})
@@ -1683,9 +1684,13 @@ window.__ModuleLoader__.load({
       let cancelled = false
       const reqTurn = myTurn
       if (!reqTurn) return undefined
+      if (latest === false) {
+        setUiPanel(null)
+        setSceneMap(null)
+      }
       if (!settled && !greeting && reqTurn !== 1) return undefined
       if (latest === true) latestTurnRef.current = reqTurn
-      ui.callHost('dsh-card-jinyong2-mvp/get-turn-activity', { gameId, turn: reqTurn }).then(r => {
+      ui.callHost('dsh-card-jinyong2-mvp/get-turn-activity', { gameId, turn: reqTurn, latest: latest === true }).then(r => {
         if (cancelled) return
         if (r?.activity && !greeting) setSettledAct(r.activity)
         if ((latest === true || latestTurnRef.current <= reqTurn) && !streaming) {
