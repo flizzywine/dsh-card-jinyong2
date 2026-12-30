@@ -163,11 +163,32 @@ export function apply(ctx) {
 
   // 显式单局轮次状态机（杜绝轮间瞬态闪现、跨轮数据串位与异步竞态）：
   // phase: 'idle'（稳定态，可为最新轮展示抉择卡） | 'in_turn'（轮前行动/战斗结算/正文流式进行中，禁止为旧轮计算任何新抉择卡）
-  const turnScratch = new Map() // gameId -> { baseTurn, statData, phase: 'idle' | 'in_turn', hardRuledTurn?, hardSet? }
-  const roamBuffer = new Map() // gameId -> { logs: string[], mvuSet: Record<string, any>, finalLocation: string, targetTurn?: number }
+  const turnScratch = new Map() // gameId -> 本轮工作变量、正文基线及行动来源
+  const roamBuffer = new Map() // gameId -> 本轮漫游日志和待写入的差分
+  const roamByChat = new Map() // 宿主结算按 chatId 定位，两张表引用同一个缓冲记录
   const consumedPanelsByGame = new Map() // gameId -> { [panelId]: actedTurn }
   const pendingActivities = new Map()
   const recentActivityByGame = new Map()
+
+  function atBase(record, state) {
+    return record && state && record.baseTurn === state.turn && record.baseVersion === state.textVersion
+  }
+
+  function clearRoam(gameId) {
+    const roam = roamBuffer.get(gameId)
+    if (roam?.chatId && roamByChat.get(roam.chatId) === roam) roamByChat.delete(roam.chatId)
+    roamBuffer.delete(gameId)
+  }
+
+  function clearWorkingTurn(gameId) {
+    clearRoam(gameId)
+    turnScratch.delete(gameId)
+  }
+
+  tavern.onTimelineChanged?.(({ gameId, kind }) => {
+    if (kind !== 'fork') clearWorkingTurn(gameId)
+  })
+  tavern.onGameRemoved?.(({ gameId }) => clearWorkingTurn(gameId))
 
   async function readConsumedPanels(gameId) {
     if (!gameId) return {}
@@ -223,18 +244,18 @@ export function apply(ctx) {
     }
   }
 
-  async function readWorkingStatData(gameId) {
-    const ts = await tavern.getTurnState({ gameId }).catch(() => null)
+  async function readWorkingStatData(gameId, state, { ignorePrepared = false } = {}) {
+    const ts = state ?? await tavern.getTurnState({ gameId }).catch(() => null)
     const turn = Number(ts?.turn) || 0
-    const cached = turnScratch.get(gameId)
-    const hasPendingRoam = Boolean(roamBuffer.get(gameId)?.logs?.length)
-    if (cached && cached.baseTurn > turn) {
-      turnScratch.delete(gameId)
-      roamBuffer.delete(gameId)
-    } else if (cached && (cached.phase === 'in_turn' && (cached.baseTurn === turn || cached.baseTurn + 1 === turn))) {
+    const previous = turnScratch.get(gameId)
+    const cached = ignorePrepared && previous?.preparedAction ? null : previous
+    const roam = roamBuffer.get(gameId)
+    if (atBase(cached, ts) && (cached.phase === 'in_turn' || (roam?.ready && atBase(roam, ts)))) {
       return cached.statData
-    } else if (cached && hasPendingRoam && cached.baseTurn === turn) {
-      return cached.statData
+    }
+    if (cached?.phase === 'in_turn' && cached.baseTurn + 1 === turn && cached.baseTurn > 0) {
+      const base = await tavern.getTurn({ gameId, turn: cached.baseTurn }).catch(() => null)
+      if (atBase(cached, base) && turnScratch.get(gameId) === cached) return cached.statData
     }
 
     let stat = null
@@ -260,17 +281,20 @@ export function apply(ctx) {
       // 兼容旧存档地点名：衡阳·回雁客栈 -> 衡阳·客栈
       if (stat?.位置?.当前地点 === '衡阳·回雁客栈') stat.位置.当前地点 = '衡阳·客栈'
       if (stat?.位置?.当前地点 === '衡阳·回雁客栈二楼') stat.位置.当前地点 = '衡阳·客栈二楼'
-      turnScratch.set(gameId, { baseTurn: turn, statData: stat, phase: cached?.phase || 'idle' })
+      if (turnScratch.get(gameId) === previous) {
+        turnScratch.set(gameId, { baseTurn: turn, baseVersion: ts?.textVersion, statData: stat, phase: 'idle' })
+      }
     }
     return stat
   }
 
-  async function syncStatToOfficialMvu(gameId, statData) {
+  async function syncStatToOfficialMvu(gameId, statData, expected) {
     if (typeof tavern.setVariables !== 'function' || !gameId || !statData) return false
     try {
       const ts = await tavern.getTurnState({ gameId })
-      if (!ts || !ts.settled || !ts.turn || !ts.textVersion) return false
+      if (!ts || !ts.settled || !ts.turn || !ts.textVersion || (expected && !atBase(expected, ts))) return false
       const rec = await tavern.getTurn({ gameId, turn: ts.turn }).catch(() => null)
+      if (rec?.textVersion !== ts.textVersion) return false
       const curVars = (rec?.variables && typeof rec.variables === 'object') ? JSON.parse(JSON.stringify(rec.variables)) : {}
       curVars.stat_data = JSON.parse(JSON.stringify(statData))
       await tavern.setVariables({ gameId, turn: ts.turn, textVersion: ts.textVersion, variables: curVars })
@@ -287,8 +311,10 @@ export function apply(ctx) {
     const nextPhase = phase || prevScratch?.phase || 'idle'
     turnScratch.set(gameId, {
       baseTurn: prevScratch?.phase === 'in_turn' ? prevScratch.baseTurn : turn,
+      baseVersion: prevScratch?.phase === 'in_turn' ? prevScratch.baseVersion : ts?.textVersion,
       statData,
       phase: nextPhase,
+      preparedAction: prevScratch?.preparedAction,
       hardRuledTurn: hardRuledTurn ?? prevScratch?.hardRuledTurn,
       hardSet: hardSet ? { ...(prevScratch?.hardSet || {}), ...hardSet } : prevScratch?.hardSet,
     })
@@ -302,17 +328,15 @@ export function apply(ctx) {
     try {
       tavern.registerMvuController({
         name: 'jinyong2-mvp-derived',
-        tick(mvuCtx) {
+        async tick(mvuCtx) {
           const pa = mvuCtx?.playerAction
           let setMap = (pa && pa.name === 'jianghu_action' && pa.data?.set) ? { ...pa.data.set } : null
           // 若玩家未点按钮而是直接在输入框打字发送，自动把静默累积的场景漫游状态差分并入官方 MVU
-          if (!setMap) {
-            const turnNum = Number(mvuCtx?.turn) || 0
-            for (const [, buf] of roamBuffer.entries()) {
-              if (buf && buf.targetTurn === turnNum && buf.mvuSet && Object.keys(buf.mvuSet).length) {
-                setMap = { ...buf.mvuSet }
-                break
-              }
+          if (!setMap && mvuCtx?.chatId && mvuCtx.branchId) {
+            const buf = roamByChat.get(mvuCtx.chatId)
+            if (buf?.branchId === mvuCtx.branchId && buf.targetTurn === mvuCtx.turn && Object.keys(buf.mvuSet).length) {
+              const base = await tavern.getTurn({ gameId: buf.gameId, turn: buf.baseTurn }).catch(() => null)
+              if (atBase(buf, base) && roamByChat.get(mvuCtx.chatId) === buf) setMap = { ...buf.mvuSet }
             }
           }
           const CANONICAL_LOCS = new Set([
@@ -484,27 +508,25 @@ export function apply(ctx) {
           set[`/行囊/${item}`] = bag[item]
           const maxHp = Number(h.气血上限) || 120
           const maxMp = Number(h.内力上限) || 80
+          // 药物没有改变的数值不应覆盖随后发生的剧情变化。
+          const updateHero = (key, value) => {
+            if (h[key] !== value) set[`/侠客/${key}`] = value
+            h[key] = value
+          }
           if (item === '金创药') {
-            h.气血 = Math.min(maxHp, (Number(h.气血) || maxHp) + 55)
-            h.伤势 = h.气血 >= maxHp * 0.7 ? '完好' : h.伤势
-            set['/侠客/气血'] = h.气血
-            set['/侠客/伤势'] = h.伤势
+            updateHero('气血', Math.min(maxHp, (Number(h.气血) || maxHp) + 55))
+            if (h.气血 >= maxHp * 0.7) updateHero('伤势', '完好')
             return { text: '服下【金创药】疗伤。', set, prompt: `【服药已结算】金创药 -1，气血恢复至 ${h.气血}/${maxHp}。` }
           }
           if (item === '小还丹') {
-            h.气血 = Math.min(maxHp, (Number(h.气血) || maxHp) + 40)
-            h.内力 = Math.min(maxMp, (Number(h.内力) || maxMp) + 45)
-            set['/侠客/气血'] = h.气血
-            set['/侠客/内力'] = h.内力
+            updateHero('气血', Math.min(maxHp, (Number(h.气血) || maxHp) + 40))
+            updateHero('内力', Math.min(maxMp, (Number(h.内力) || maxMp) + 45))
             return { text: '服下【小还丹】回气调息。', set, prompt: `【服药已结算】小还丹 -1，气血 ${h.气血}/${maxHp}，内力 ${h.内力}/${maxMp}。` }
           }
           if (item === '生生造化丹') {
-            h.气血 = Math.min(maxHp, (Number(h.气血) || maxHp) + 100)
-            h.内力 = Math.min(maxMp, (Number(h.内力) || maxMp) + 60)
-            h.伤势 = '完好'
-            set['/侠客/气血'] = h.气血
-            set['/侠客/内力'] = h.内力
-            set['/侠客/伤势'] = '完好'
+            updateHero('气血', Math.min(maxHp, (Number(h.气血) || maxHp) + 100))
+            updateHero('内力', Math.min(maxMp, (Number(h.内力) || maxMp) + 60))
+            updateHero('伤势', '完好')
             return { text: '服下疗伤圣药【生生造化丹】。', set, prompt: `【服药已结算】生生造化丹 -1，气血 ${h.气血}/${maxHp}，内力 ${h.内力}/${maxMp}，伤势痊愈。` }
           }
           return { text: `动用行囊中的【${item}】。`, set, prompt: `【物品消耗已结算】${item} -1，请结合场景描写效果。` }
@@ -592,13 +614,20 @@ export function apply(ctx) {
 
       tavern.registerPlayerAction({
         name: 'jianghu_action',
-        async prepare({ gameId, payload }) {
+        async prepare({ gameId, payload, state }) {
           if (!await isOwnGame(gameId)) throw new Error('非本人物卡对局')
-          const stat = JSON.parse(JSON.stringify(await readWorkingStatData(gameId)))
+          const tsPrep = state ?? await tavern.getTurnState({ gameId }).catch(() => null)
+          const baseTurn = Number(tsPrep?.turn) || 0
+          const previousScratch = turnScratch.get(gameId)
+          const uncommittedAction = previousScratch?.preparedAction && atBase(previousScratch, tsPrep)
+          const roam = roamBuffer.get(gameId)
+          const pendingRoam = atBase(roam, tsPrep) ? roam : null
+          const stat = JSON.parse(JSON.stringify(await readWorkingStatData(gameId, tsPrep, { ignorePrepared: true })))
+          if (uncommittedAction) applyPointerSet(stat, pendingRoam?.mvuSet)
           const { nodes: mapNodes } = await loadMapFromWorldbook(gameId, stat)
           const p = payload || {}
           if (p.kind === 'batch' && Array.isArray(p.actions) && p.actions.length) {
-            const combinedSet = {}
+            const combinedSet = { ...pendingRoam?.mvuSet }
             const texts = []
             const prompts = []
             for (const sub of p.actions.slice(0, 6)) {
@@ -607,12 +636,10 @@ export function apply(ctx) {
               texts.push(r.text)
               prompts.push(r.prompt)
             }
-            const tsPrep = await tavern.getTurnState({ gameId }).catch(() => null)
-            const baseTurn = Number(tsPrep?.turn) || 0
             for (const sub of p.actions.slice(0, 6)) {
               if (sub?.panelId) await markPanelConsumed(gameId, sub.panelId, baseTurn + 1)
             }
-            turnScratch.set(gameId, { baseTurn, statData: stat, phase: 'in_turn', hardRuledTurn: baseTurn + 1, hardSet: combinedSet })
+            turnScratch.set(gameId, { baseTurn, baseVersion: tsPrep?.textVersion, statData: stat, phase: 'in_turn', preparedAction: true, hardRuledTurn: baseTurn + 1, hardSet: combinedSet })
             await tavern.publishState({ gameId, name: 'jy-state', data: { statData: stat } }).catch(() => {})
             return {
               text: texts.join('随后'),
@@ -621,12 +648,10 @@ export function apply(ctx) {
             }
           }
           const single = runSingleAction(stat, p, mapNodes)
-          const tsPrep = await tavern.getTurnState({ gameId }).catch(() => null)
-          const baseTurn = Number(tsPrep?.turn) || 0
           if (p.panelId) await markPanelConsumed(gameId, p.panelId, baseTurn + 1)
           // 自动合并静默累积的场景漫游日志与状态差分，同时写入可见输入气泡 (mergedText) 与模型提示词 (mergedPrompt)
-          const pendingRoam = roamBuffer.get(gameId)
-          let mergedSet = { ...(turnScratch.get(gameId)?.hardSet || {}), ...single.set }
+          const priorSet = !uncommittedAction && atBase(previousScratch, tsPrep) ? previousScratch.hardSet : null
+          let mergedSet = { ...priorSet, ...single.set }
           let mergedText = single.text
           let mergedPrompt = single.prompt
           if (pendingRoam && (pendingRoam.logs.length || Object.keys(pendingRoam.mvuSet).length)) {
@@ -638,7 +663,7 @@ export function apply(ctx) {
             }
             pendingRoam.targetTurn = baseTurn + 1
           }
-          turnScratch.set(gameId, { baseTurn, statData: stat, phase: 'in_turn', hardRuledTurn: baseTurn + 1, hardSet: mergedSet })
+          turnScratch.set(gameId, { baseTurn, baseVersion: tsPrep?.textVersion, statData: stat, phase: 'in_turn', preparedAction: true, hardRuledTurn: baseTurn + 1, hardSet: mergedSet })
           await tavern.publishState({ gameId, name: 'jy-state', data: { statData: stat } }).catch(() => {})
           return { text: mergedText, data: { kind: p.kind, set: mergedSet }, prompt: mergedPrompt }
         },
@@ -1203,17 +1228,13 @@ export function apply(ctx) {
       const h = stat.侠客 || {}
       let out = `【金庸群侠传2 · 当前状态】${h.姓名 || '无名少侠'}（${h.门派 || '江湖散人'}｜${h.境界 || '三流武人'}｜气血 ${h.气血 ?? 120}/${h.气血上限 ?? 120}｜内力 ${h.内力 ?? 80}/${h.内力上限 ?? 80}｜银两 ${h.银两 ?? 50}｜声望 ${h.声望 ?? 5}｜侠义 ${h.侠义 ?? 10}）。`
       // 若玩家在上一轮场景 UI 中进行了无感知连续交互，且本轮是直接打字发送的，自动附带过程日志并绑定本轮 MVU 落盘
-      const roam = roamBuffer.get(gameId)
-      if (roam && roam.logs.length > 0 && !isGameInTurn(gameId)) {
+      if (roamBuffer.has(gameId) && !isGameInTurn(gameId)) {
         const ts = await tavern.getTurnState({ gameId }).catch(() => null)
-        const targetTurn = (Number(ts?.turn) || 0) + 1
-        roam.targetTurn = targetTurn
-        const curScratch = turnScratch.get(gameId)
-        if (curScratch) {
-          curScratch.hardRuledTurn = targetTurn
-          curScratch.hardSet = { ...(curScratch.hardSet || {}), ...roam.mvuSet }
+        const roam = roamBuffer.get(gameId)
+        if (atBase(roam, ts) && roam.logs.length) {
+          roam.targetTurn = ts.turn + 1
+          out += `\n\n【刚刚完成的场景交互（已硬结算，无需重复结算数值，请自然融入本轮正文）】\n${roam.logs.map((l, i) => `${i + 1}. ${l}`).join('\n')}`
         }
-        out += `\n\n【刚刚完成的场景交互（已硬结算，无需重复结算数值，请自然融入本轮正文）】\n${roam.logs.map((l, i) => `${i + 1}. ${l}`).join('\n')}`
       }
       return out
     },
@@ -1687,23 +1708,44 @@ export function apply(ctx) {
   // 5. 浏览器侧 RPC
   tavern.handle('dsh-card-jinyong2-mvp/record-roam-step', async ({ gameId, log, mvuDelta, finalLocation } = {}) => {
     if (!await isOwnGame(gameId)) return { ok: false }
-    const stat = JSON.parse(JSON.stringify(await readWorkingStatData(gameId)))
-    if (mvuDelta && typeof mvuDelta === 'object') {
-      applyPointerSet(stat, mvuDelta)
+    const state = await tavern.getTurnState({ gameId }).catch(() => null)
+    if (!state?.turn || !state.textVersion || isGameInTurn(gameId)) return { ok: false, syncedMvu: false }
+    let buf = roamBuffer.get(gameId)
+    if (!atBase(buf, state)) {
+      clearRoam(gameId)
+      buf = { gameId, baseTurn: state.turn, baseVersion: state.textVersion, logs: [], mvuSet: {}, ready: false }
+      roamBuffer.set(gameId, buf)
     }
+    const identity = buf.chatId ? buf : await tavern.getTimeline?.({ gameId }).catch(() => null)
+    const stat = JSON.parse(JSON.stringify(await readWorkingStatData(gameId, state)))
+    const current = await tavern.getTurnState({ gameId }).catch(() => null)
+    if (!atBase(buf, current) || roamBuffer.get(gameId) !== buf || isGameInTurn(gameId)) {
+      return { ok: false, syncedMvu: false }
+    }
+    const delta = mvuDelta && typeof mvuDelta === 'object' ? mvuDelta : {}
+    applyPointerSet(stat, delta)
     if (finalLocation) {
       if (!stat.位置) stat.位置 = {}
       stat.位置.当前地点 = String(finalLocation)
     }
-    const buf = roamBuffer.get(gameId) || { logs: [], mvuSet: {}, finalLocation: '' }
+    const updates = { ...buf.mvuSet, ...delta }
+    if (finalLocation) updates['/位置/当前地点'] = String(finalLocation)
+    const syncedMvu = await syncStatToOfficialMvu(gameId, stat, buf)
+    if (roamBuffer.get(gameId) !== buf) return { ok: syncedMvu, syncedMvu }
+    if (identity?.gameId === gameId && identity.chatId && identity.branchId) {
+      buf.chatId = identity.chatId
+      buf.branchId = identity.branchId
+      roamByChat.set(buf.chatId, buf)
+    } else if (!syncedMvu) {
+      clearRoam(gameId)
+      return { ok: false, syncedMvu }
+    }
     const cleanLog = String(log || '').trim()
     if (cleanLog && buf.logs[buf.logs.length - 1] !== cleanLog) buf.logs.push(cleanLog)
-    if (mvuDelta && typeof mvuDelta === 'object') Object.assign(buf.mvuSet, mvuDelta)
-    if (finalLocation) buf.finalLocation = String(finalLocation)
-    roamBuffer.set(gameId, buf)
-    await persistScratch(gameId, stat, { hardSet: buf.mvuSet })
-    // 立即将位置、气血、内力、银两、行囊、医疗等程序化变动直接写入官方 MVU stat_data（程序+LLM 共管同一份权威变量）
-    const syncedMvu = await syncStatToOfficialMvu(gameId, stat)
+    buf.mvuSet = syncedMvu ? {} : updates
+    buf.ready = true
+    turnScratch.set(gameId, { baseTurn: buf.baseTurn, baseVersion: buf.baseVersion, statData: stat, phase: 'idle' })
+    await tavern.publishState({ gameId, name: 'jy-state', data: { statData: stat } }).catch(() => {})
     return { ok: true, count: buf.logs.length, syncedMvu }
   })
 
@@ -2069,9 +2111,14 @@ export function apply(ctx) {
 
   tavern.onTurnSettled(async ({ gameId, turn, textVersion }) => {
     if (!await isOwnGame(gameId)) return
+    const isCurrent = async () => {
+      const state = await tavern.getTurnState({ gameId }).catch(() => null)
+      return state?.turn === turn && state.textVersion === textVersion
+    }
+    if (!await isCurrent()) return
     const prevScratch = turnScratch.get(gameId)
-    turnScratch.delete(gameId)
-    roamBuffer.delete(gameId)
+    if (roamBuffer.get(gameId)?.baseTurn < turn) clearRoam(gameId)
+    if (prevScratch?.baseTurn < turn || prevScratch?.hardRuledTurn === turn) turnScratch.delete(gameId)
     const prevRoll = turnPlotRollByGame.get(gameId)
     turnPlotRollByGame.delete(gameId)
     const fresh = await readWorkingStatData(gameId)
@@ -2094,6 +2141,7 @@ export function apply(ctx) {
       if (missed) {
         applyPointerSet(fresh, prevScratch.hardSet)
         const prev = (await tavern.readGameData({ gameId }).catch(() => null)) || {}
+        if (!await isCurrent()) return
         await tavern.saveGameData({ gameId, data: { ...prev, statData: fresh, hardFallbackTurn: Number(turn) } }).catch(() => {})
       }
     }
@@ -2103,6 +2151,7 @@ export function apply(ctx) {
       loadMapFromWorldbook(gameId, fresh),
     ])
     const mapData = await buildMapDataPayload(gameId, mapInfo, fresh)
+    if (!await isCurrent()) return
     // turnData 只持久化不可变的历史战报 activity；内嵌奖励/武学卡已由宿主 inlineCard 原生落盘
     if (recent) {
       recentActivityByGame.delete(gameId)

@@ -1,0 +1,357 @@
+import assert from 'node:assert/strict'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+import { pathToFileURL } from 'node:url'
+import test from 'node:test'
+
+const hostRoot = process.env.DSH_TAVERN_ROOT
+if (!hostRoot) throw new Error('Set DSH_TAVERN_ROOT to the DSH Tavern source checkout')
+const hostImport = path => import(pathToFileURL(resolve(hostRoot, path)).href)
+const { createTavernPluginApi } = await hostImport('tavern-plugin/lib/plugin-api.js')
+const { createPluginData } = await hostImport('tavern-plugin/lib/domain/plugin-data.js')
+const { createProfileDataStore } = await hostImport('tavern-plugin/lib/profile-data-store.js')
+const { createMvuSettlementModule } = await hostImport('tavern-plugin/lib/domain/mvu-background-settlement.js')
+const { createPlayerActions } = await hostImport('tavern-plugin/lib/domain/player-actions.js')
+const { createPlayHandlers } = await hostImport('tavern-plugin/lib/rpc/play.js')
+const { createLocalMvuRuntime } = await hostImport('bin/lib/mvu-json-patch.mjs')
+const original = process.env.JINYONG2_PLUGIN
+const { apply, name } = await import(original ? pathToFileURL(resolve(original)).href : '../plugin/index.mjs')
+const cardDefinition = JSON.parse(await readFile(new URL('../card.json', import.meta.url), 'utf8'))
+const card = { path: 'cards/jinyong2.json', name: '金庸群侠传2' }
+const entries = cardDefinition.data.character_book.entries
+const init = JSON.parse(entries.find(entry => /^\[initvar\]/i.test(entry.comment ?? entry.title)).content)
+
+function game(suffix, silver) {
+  const sessionId = 'game-' + suffix
+  const chatId = 'chat-' + suffix
+  const variables = structuredClone(init.stat_data ? init : { stat_data: init })
+  variables.stat_data.侠客.银两 = silver
+  return { sessionId, chatId, branchId: 'shared-branch', latest: 3, rows: new Map([
+    [3, { sessionId, chatId, turn: 3, key: suffix + '-3', text: '走进客栈。', card, variables }]
+  ]) }
+}
+
+async function setup(t) {
+  const root = await mkdtemp(join(tmpdir(), 'jinyong2-roam-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const store = createProfileDataStore({ dataRoot: root })
+  const data = createPluginData({ store })
+  const a = game('a', 50)
+  const b = game('b', 80)
+  const games = new Map([a, b].map(item => [item.sessionId, item]))
+  const current = id => {
+    const g = games.get(id)
+    return g.rows.get(g.latest)
+  }
+  const captures = []
+  const fixture = { allowImmediateWrite: false, timeline: async g => ({ gameId: g.sessionId, chatId: g.chatId, branchId: g.branchId }) }
+  function mount() {
+    const api = createTavernPluginApi({
+      runningUserPlugins: new Map([[name, { runtimeName: name, origin: 'card' }]]),
+      cardScope: async () => new Map([[name, { cards: [card.path] }]]),
+      cardPathOf: async id => games.has(id) ? card.path : null,
+      resolveGame: async id => games.get(id),
+      readTurnState: async id => ({ ...current(id), settled: !!current(id).variables }),
+      readTurn: async (id, turn) => games.get(id).rows.get(turn) ?? null,
+      readLatestSettledTurn: async id => games.get(id).notify ?? (current(id).variables ? current(id) : null),
+      currentKey: async (id, turn) => games.get(id).rows.get(turn)?.key ?? null,
+      getTimeline: async id => fixture.timeline(games.get(id)),
+      readVariables: async material => material.variables,
+      writeVariables: async (material, variables) => {
+        if (!fixture.allowImmediateWrite) throw new Error('Fixture: official immediate write unavailable')
+        material.variables = variables
+      },
+      data, media: { issue: async () => {} }
+    })
+    const tavern = Object.create(api.service, { ctx: { value: { fiber: { name } } } })
+    apply({ tavern })
+    return { api, tavern }
+  }
+  let mounted = mount()
+  const start = async (g, key = g.sessionId + '-4') => {
+    let sections
+    const play = createPlayHandlers({
+      str: value => String(value ?? ''),
+      ctx: { get: () => ({
+        async prompt({ sessionId, content }) {
+          sections = await mounted.api.turnContext({ gameId: sessionId, turn: g.latest + 1, input: content[0].text })
+          const row = { ...current(sessionId), turn: g.latest + 1, key, variables: null }
+          g.rows.set(++g.latest, row)
+        }
+      }) }
+    })
+    await play.sendPlayerInput({ sessionId: g.sessionId, text: '继续前行。' })
+    return sections
+  }
+  async function settle(g, { playerAction, operations = [], runModel = false } = {}) {
+    const row = current(g.sessionId)
+    const previous = g.rows.get(g.latest - 1)
+    const runtime = createLocalMvuRuntime()
+    const mvu = createMvuSettlementModule({
+      model: { async run({ onToolCall }) {
+        assert.equal(runModel, true, 'resuming a submission must not call a model')
+        await onToolCall({ name: 'mvu_submit_update', arguments: { operations } })
+        return { text: '' }
+      } },
+      runtime: { async settleMvuUpdate(request) {
+        captures.push({ id: request.sessionId, command: request.command })
+        return runtime.settleMvuUpdate(request)
+      } }
+    })
+    const input = {
+      operationId: g.sessionId + '-mvu', chatId: g.chatId, branchId: g.branchId, sessionId: g.sessionId,
+      turn: row.turn, basedOnRevision: row.turn, messageId: 0, swipeId: 0, storyText: row.text, currentVariables: previous.variables,
+      playerAction, mvuControllers: await mounted.api.mvuControllersFor(g.sessionId)
+    }
+    const result = runModel
+      ? await mvu.settleVariables(input)
+      : await mvu.resumeVariables({ ...input, submission: { operations } })
+    if (['updated', 'empty', 'unchanged'].includes(result.receipt.status)) {
+      const path = g.chatId + '-' + row.turn + '.json'
+      await store.writeJson(path, result.variables)
+      row.variables = await store.readJson(path)
+    }
+    return result
+  }
+  async function notify(g, row = current(g.sessionId)) {
+    g.notify = row
+    await mounted.api.turnSettled(g.sessionId)
+    delete g.notify
+  }
+  const readState = g => mounted.api.callHandler(name + '/get-state', { gameId: g.sessionId })
+  const prepare = async (g, payload, { abort = false } = {}) => {
+    const row = current(g.sessionId)
+    const chat = { id: g.chatId, cardPath: card.path, timeline: { branchId: g.branchId, revision: row.turn }, messages: [] }
+    let playerAction
+    const actions = createPlayerActions({
+      read: async () => chat,
+      prepare: mounted.api.preparePlayerAction,
+      prompt(sessionId, requestId, userText) {
+        const input = { sessionId, requestId, userText, turn: row.turn + 1 }
+        actions.actionFor(input, chat, row.variables)
+        if (abort) {
+          actions.finish(input, new Error('fixture: interrupted before assistant reply'))
+          return
+        }
+        playerAction = actions.actionFor(input, chat, row.variables, true)
+        actions.finish(input)
+      }
+    })
+    await createPlayHandlers({ playerActions: actions }).submitPlayerAction({
+      sessionId: g.sessionId, plugin: name, name: 'jianghu_action', requestId: g.sessionId + '-action',
+      payload: { turn: row.turn, textVersion: row.key, ...payload }
+    })
+    return playerAction
+  }
+  return Object.assign(fixture, {
+    a, b, games, data, captures, start, settle, notify, readState, prepare,
+    restart: () => { mounted = mount() },
+    getApi: () => mounted.api,
+    getTavern: () => mounted.tavern,
+    roam: g => mounted.api.callHandler(name + '/record-roam-step', {
+      gameId: g.sessionId, log: '在客栈花费 10 两', mvuDelta: { '/侠客/银两': 40 }, finalLocation: '衡阳·客栈'
+    })
+  })
+}
+
+const silver = variables => variables.stat_data.侠客.银两
+const shown = view => view.statData.侠客.银两
+const pluginState = (h, g, event) => h.getApi().pluginState(g.sessionId, name, event)
+const shadow = (h, g) => h.data.readGame({ chatId: g.chatId, owner: name })
+
+async function waitFor(check) {
+  for (let i = 0; i < 100; i++) {
+    if (await check()) return
+    await delay(5)
+  }
+  assert.fail('timed out waiting for plugin publication')
+}
+
+test('同轮 A 有待结算漫游差分，B 结算和重开时保持独立，A 的差分仍落盘', async t => {
+  const h = await setup(t)
+  const { a, b } = h
+  const roam = await h.roam(a)
+  assert.equal(roam.syncedMvu, false)
+  assert.equal(shown(await h.readState(a)), 40)
+  assert.match(JSON.stringify(await h.start(a)), /客栈花费 10 两/)
+  assert.doesNotMatch(JSON.stringify(await h.start(b)), /客栈花费 10 两/)
+  const resultB = await h.settle(b)
+  await h.notify(b)
+  await waitFor(() => pluginState(h, b, 'jy-state'))
+  const beforeReopen = {
+    formal: silver(resultB.variables), saved: await shadow(h, b), shown: shown(await h.readState(b)),
+    published: shown(await pluginState(h, b, 'jy-state')),
+    map: (await pluginState(h, b, 'jy-turn-ui')).mapData.statBrief.silver
+  }
+  const resultA = await h.settle(a)
+  await h.notify(a)
+  await waitFor(() => pluginState(h, a, 'jy-turn-ui'))
+  h.restart()
+  const afterReopen = { a: shown(await h.readState(a)), b: shown(await h.readState(b)) }
+  assert.deepEqual({ beforeReopen, afterReopen, a: silver(resultA.variables) }, {
+    beforeReopen: { formal: 80, saved: null, shown: 80, published: 80, map: 80 }, afterReopen: { a: 40, b: 80 }, a: 40
+  })
+  assert.doesNotMatch(h.captures.find(item => item.id === b.sessionId).command, /银两/)
+  assert.match(h.captures.find(item => item.id === a.sessionId).command, /银两/)
+})
+
+test('同一局重生成、回退换分支与分叉不继承原轮漫游差分', async t => {
+  for (const kind of ['regenerate', 'rollback', 'fork', 'branch-without-notice']) await t.test(kind, async t => {
+    const h = await setup(t)
+    const { a } = h
+    assert.equal((await h.roam(a)).ok, true)
+    await h.start(a)
+    if (kind === 'fork') {
+      const fork = game('fork', 50)
+      h.games.set(fork.sessionId, fork)
+      await h.data.copyForFork({ sourceChatId: a.chatId, targetChatId: fork.chatId, keyMap: new Map() })
+      await h.getApi().timelineChanged(fork.sessionId, { kind, turn: 3, fromGameId: a.sessionId })
+      assert.equal(await shadow(h, fork), null)
+      await h.start(fork)
+      assert.equal(silver((await h.settle(fork)).variables), 50)
+      assert.equal(silver((await h.settle(a)).variables), 40)
+      return
+    }
+    if (kind === 'rollback') {
+      a.latest = 3
+      a.branchId = 'new-branch'
+      await h.getApi().timelineChanged(a.sessionId, { kind, turn: 3 })
+      await h.start(a, 'new-4')
+    } else if (kind === 'regenerate') {
+      a.rows.get(4).key = 'regenerated-4'
+      await h.getApi().timelineChanged(a.sessionId, { kind, turn: 4 })
+    } else {
+      a.branchId = 'new-branch'
+    }
+    assert.equal(shown(await h.readState(a)), 50)
+    assert.equal(silver((await h.settle(a)).variables), 50)
+  })
+})
+
+test('正文换版本后迟到的结算通知不清除新版本的漫游，也不广播旧轮 UI', async t => {
+  const h = await setup(t)
+  const { a } = h
+  const previous = structuredClone(a.rows.get(3))
+  a.rows.get(3).key = 'replacement-3'
+  assert.equal((await h.roam(a)).ok, true)
+  const quiet = Promise.withResolvers()
+  const originalReadState = h.getTavern().getTurnState
+  h.getTavern().getTurnState = async args => {
+    const state = await originalReadState.call(h.getTavern(), args)
+    quiet.resolve()
+    return state
+  }
+  await h.notify(a, previous)
+  await quiet.promise
+  assert.equal(await pluginState(h, a, 'jy-turn-ui'), null)
+  assert.match(JSON.stringify(await h.start(a)), /客栈花费 10 两/)
+  assert.equal(silver((await h.settle(a)).variables), 40)
+})
+
+test('读取身份期间换分支的请求失效，另一对话继续结算', async t => {
+  const h = await setup(t)
+  const { a, b } = h
+  const entered = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  h.timeline = async g => {
+    const snapshot = { gameId: g.sessionId, chatId: g.chatId, branchId: g.branchId }
+    entered.resolve()
+    await release.promise
+    return snapshot
+  }
+  const roam = h.roam(a)
+  await entered.promise
+  a.branchId = 'new-branch'
+  await h.getApi().timelineChanged(a.sessionId, { kind: 'rollback', turn: 3 })
+  await h.start(b)
+  assert.equal(silver((await h.settle(b)).variables), 80)
+  release.resolve()
+  assert.deepEqual(await roam, { ok: false, syncedMvu: false })
+  assert.equal(shown(await h.readState(a)), 50)
+  assert.equal(await pluginState(h, a, 'jy-state'), null)
+})
+
+test('宿主无法证明漫游身份时，只接受已经成功的同局正式即时写入', async t => {
+  const h = await setup(t)
+  const { a, b } = h
+  for (const timeline of [
+    async () => { throw new Error('旧宿主不支持或读取失败') },
+    async () => ({ gameId: b.sessionId, chatId: b.chatId, branchId: b.branchId })
+  ]) {
+    h.timeline = timeline
+    assert.deepEqual(await h.roam(a), { ok: false, syncedMvu: false })
+    assert.equal(shown(await h.readState(a)), 50)
+  }
+  h.allowImmediateWrite = true
+  assert.equal((await h.roam(a)).syncedMvu, true)
+  assert.equal(silver(a.rows.get(3).variables), 40)
+  await h.start(a)
+  await h.start(b)
+  assert.equal(silver((await h.settle(b)).variables), 80)
+  assert.equal(silver((await h.settle(a)).variables), 40)
+})
+
+test('插件重启仅从正式变量恢复漫游，未写入的差分不会回到新插件实例', async t => {
+  const h = await setup(t)
+  const { a } = h
+  assert.equal((await h.roam(a)).ok, true)
+  h.restart()
+  assert.equal(shown(await h.readState(a)), 50)
+  assert.equal(await shadow(h, a), null)
+  h.allowImmediateWrite = true
+  assert.equal((await h.roam(a)).syncedMvu, true)
+  h.restart()
+  assert.equal(shown(await h.readState(a)), 40)
+})
+
+test('满血服金创药不覆盖模型同轮气血变化，仍扣药并写入声望', async t => {
+  const h = await setup(t)
+  const { a } = h
+  const stat = a.rows.get(3).variables.stat_data
+  Object.assign(stat.侠客, { 气血: 120, 气血上限: 120, 伤势: '完好', 声望: 0 })
+  stat.行囊.金创药 = 2
+  const playerAction = await h.prepare(a, { kind: 'use_item', item: '金创药' })
+  await h.start(a)
+  const result = await h.settle(a, { playerAction, operations: [
+    { op: 'delta', path: '/侠客/气血', value: -20 },
+    { op: 'delta', path: '/侠客/声望', value: 9 }
+  ] })
+  const saved = a.rows.get(4).variables?.stat_data
+  assert.deepEqual({ status: result.receipt.status, hp: saved?.侠客.气血, rep: saved?.侠客.声望, medicine: saved?.行囊.金创药 }, {
+    status: 'updated', hp: 100, rep: 9, medicine: 1
+  }, JSON.stringify(result.receipt.failures))
+})
+
+test('受伤服金创药仍正常恢复气血并扣药', async t => {
+  const h = await setup(t)
+  const { a } = h
+  const stat = a.rows.get(3).variables.stat_data
+  Object.assign(stat.侠客, { 气血: 60, 气血上限: 120, 伤势: '负伤' })
+  stat.行囊.金创药 = 2
+  const playerAction = await h.prepare(a, { kind: 'use_item', item: '金创药' })
+  await h.start(a)
+  const result = await h.settle(a, { playerAction, runModel: true })
+  const saved = a.rows.get(4).variables?.stat_data
+  assert.equal(result.receipt.status, 'updated')
+  assert.equal(saved.侠客.气血, 115)
+  assert.equal(saved.侠客.伤势, '完好')
+  assert.equal(saved.行囊.金创药, 1)
+})
+
+test('可信服药请求中止后重试，从已保存行囊扣一次并保留本局漫游差分', async t => {
+  const h = await setup(t)
+  const { a } = h
+  a.rows.get(3).variables.stat_data.行囊.金创药 = 2
+  assert.equal((await h.roam(a)).ok, true)
+  const payload = { kind: 'use_item', item: '金创药' }
+  await assert.rejects(h.prepare(a, payload, { abort: true }), /interrupted before assistant reply/)
+  assert.equal(a.rows.get(3).variables.stat_data.行囊.金创药, 2)
+  const playerAction = await h.prepare(a, payload)
+  await h.start(a)
+  const result = await h.settle(a, { playerAction })
+  assert.equal(result.receipt.status, 'updated')
+  assert.equal(result.variables.stat_data.行囊.金创药, 1)
+  assert.equal(silver(result.variables), 40)
+})
