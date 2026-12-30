@@ -1948,8 +1948,8 @@ window.__ModuleLoader__.load({
         const slot = isSword ? '兵器' : '护具'
         const label = isSword ? '精钢长剑（攻+14）' : '软猬护心甲（防+12）'
         const delta = { [`/行囊/${item}`]: owned - 1, [`/装备/${slot}`]: label }
-        await ui.callHost('dsh-card-jinyong2-mvp/record-roam-step', { gameId, log: `换上【${label}】`, mvuDelta: delta, finalLocation: curLoc }).catch(() => {})
-        flash(`⚔️ 已装备【${label}】`)
+        const receipt = await ui.callHost('dsh-card-jinyong2-mvp/record-roam-step', { gameId, log: `换上【${label}】`, mvuDelta: delta, finalLocation: curLoc }).catch(() => null)
+        flash(receipt?.syncedMvu ? `⚔️ 已装备【${label}】` : receipt?.ok ? `装备【${label}】待结算` : '装备请求未提交')
         refresh()
         return
       }
@@ -1958,14 +1958,15 @@ window.__ModuleLoader__.load({
         const mpAdd = item === '生生造化丹' ? 60 : item === '小还丹' ? 45 : 0
         const nhp = Math.min(maxHp, curHp + hpAdd)
         const nmp = Math.min(maxMp, curMp + mpAdd)
-        const delta = {
-          [`/行囊/${item}`]: owned - 1,
-          '/侠客/气血': nhp,
-          '/侠客/内力': nmp,
-          '/侠客/伤势': nhp >= maxHp * 0.7 ? '完好' : (hero.伤势 || '负伤'),
-        }
-        await ui.callHost('dsh-card-jinyong2-mvp/record-roam-step', { gameId, log: `服下【${item}】，气血恢复至 ${nhp}/${maxHp}`, mvuDelta: delta, finalLocation: curLoc }).catch(() => {})
-        flash(`💊 已服下【${item}】，气血 ${nhp}/${maxHp}${mpAdd ? ` · 内力 ${nmp}/${maxMp}` : ''}`)
+        const injury = nhp >= maxHp * 0.7 ? '完好' : (hero.伤势 || '负伤')
+        const delta = { [`/行囊/${item}`]: owned - 1 }
+        if (nhp !== curHp) delta['/侠客/气血'] = nhp
+        if (nmp !== curMp) delta['/侠客/内力'] = nmp
+        if (injury !== hero.伤势) delta['/侠客/伤势'] = injury
+        const receipt = await ui.callHost('dsh-card-jinyong2-mvp/record-roam-step', { gameId, log: `服下【${item}】，气血恢复至 ${nhp}/${maxHp}`, mvuDelta: delta, finalLocation: curLoc }).catch(() => null)
+        flash(receipt?.syncedMvu
+          ? `💊 已服下【${item}】，气血 ${nhp}/${maxHp}${mpAdd ? ` · 内力 ${nmp}/${maxMp}` : ''}`
+          : receipt?.ok ? `服用【${item}】待结算` : '服药请求未提交')
         refresh()
         return
       }
