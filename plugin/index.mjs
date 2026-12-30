@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from 'node:util'
+
 // 《金庸群侠传2·白盒江湖MVP》宿主侧插件
 // 双状态空间：LLM 文字空间为权威，官方 MVU + 统一 when 条件世界书数据库 + 硬规则工具与交互 UI
 
@@ -169,6 +171,9 @@ export function apply(ctx) {
   const consumedPanelsByGame = new Map() // gameId -> { [panelId]: actedTurn }
   const pendingActivities = new Map()
   const recentActivityByGame = new Map()
+  const modelToolCalls = new Map()
+  const modelToolBatches = new Map()
+  let modelToolSequence = 0
 
   function atBase(record, state) {
     return record && state && record.baseTurn === state.turn && record.baseVersion === state.textVersion
@@ -183,6 +188,7 @@ export function apply(ctx) {
   function clearWorkingTurn(gameId) {
     clearRoam(gameId)
     turnScratch.delete(gameId)
+    modelToolBatches.delete(gameId)
   }
 
   tavern.onTimelineChanged?.(({ gameId, kind }) => {
@@ -1388,23 +1394,110 @@ export function apply(ctx) {
   }
 
   // 4.4 通过宿主统一万能工具 invoke_tool 注册非常驻场景模块（clinic_brew / shop / martial / reward）
-  if (typeof tavern.registerDynamicTool === 'function') {
-    const checkAccess = async (gameId, mod) => {
-      const stat = await readWorkingStatData(gameId)
-      const access = await checkToolModuleAccess(gameId, stat, mod)
-      if (!access.allowed) {
-        return { stat, denied: `模块「${mod}」当前未挂载（未满足世界书条件 when: ${access.conditionText}），请先前往对应地点或满足条件。` }
+  function collectToolChanges(before, after, changes, path = []) {
+    for (const [key, value] of Object.entries(after)) {
+      const nextPath = [...path, key]
+      if (value && typeof value === 'object' && !Array.isArray(value)) {
+        collectToolChanges(before?.[key], value, changes, nextPath)
+      } else if (!isDeepStrictEqual(before?.[key], value)) {
+        changes.set(JSON.stringify(nextPath), { path: nextPath, value })
       }
-      return { stat, denied: '' }
+    }
+  }
+
+  function withToolValue(root, [key, ...rest], value) {
+    const child = root && Object.hasOwn(root, key) ? root[key] : undefined
+    return { ...root, [key]: rest.length ? withToolValue(child, rest, value) : value }
+  }
+
+  async function settleToolReceipts({ gameId, turn, textVersion, variables }) {
+    if (typeof tavern.list !== 'function' || typeof tavern.update !== 'function') return
+    const saved = await tavern.readGameData({ gameId }).catch(() => null)
+    const draft = saved?.modelToolDraft
+    if (draft?.gameId !== gameId || draft.baseTurn + 1 !== turn || !Array.isArray(draft.changes)) return
+    const batch = modelToolBatches.get(gameId)
+    const base = await tavern.getTurn({ gameId, turn: draft.baseTurn }).catch(() => null)
+    if (!atBase(draft, base)) return
+    const official = variables?.stat_data
+    const valueAt = (root, path) => path.reduce((value, key) => value?.[key], root)
+    // 整批比对最终值，两笔购买可以共用一份正式变量快照。
+    const cards = (await tavern.list({ gameId, turn }).catch(() => [])).filter(card =>
+      card.current && card.textVersion === textVersion && card.kind === 'dsh-card-jinyong2-mvp/receipt' &&
+      card.data?.draftId === draft.id && card.data.settlement === 'pending'
+    )
+    const matches = batch?.id === draft.id && modelToolBatches.get(gameId) === batch &&
+      cards.some(card => card.data.draftRevision === draft.revision) && official && base.variables?.stat_data &&
+      draft.changes.some(({ path, value }) => !isDeepStrictEqual(valueAt(base.variables.stat_data, path), value)) &&
+      draft.changes.every(({ path, value }) => isDeepStrictEqual(valueAt(official, path), value))
+    for (const card of cards) {
+      await tavern.update(card.id, {
+        data: { ...card.data, settlement: matches ? 'matched' : 'unconfirmed' },
+      }).catch(() => {})
+    }
+    if (batch?.id === draft.id && modelToolBatches.get(gameId) === batch) modelToolBatches.delete(gameId)
+  }
+
+  if (typeof tavern.registerDynamicTool === 'function') {
+    function registerModelTool({ name, description, execute }) {
+      tavern.registerDynamicTool({ name, description, async execute(params, { gameId, signal } = {}) {
+        if (!gameId) return '无法定位本局，操作未提交。'
+        const run = async () => {
+          const state = await tavern.getTurnState({ gameId })
+          if (signal?.aborted || !state.turn || !state.textVersion) return '当前轮次不可用，操作未提交。'
+          let batch = modelToolBatches.get(gameId)
+          if (!atBase(batch, state)) {
+            batch = { baseTurn: state.turn, baseVersion: state.textVersion, id: null, changes: [] }
+            modelToolBatches.set(gameId, batch)
+          }
+          const isCurrent = async () => {
+            const now = await tavern.getTurnState({ gameId })
+            return !signal?.aborted && modelToolBatches.get(gameId) === batch && atBase(batch, now)
+          }
+          const saved = await tavern.readGameData({ gameId }) || {}
+          const working = await readWorkingStatData(gameId, state)
+          const before = batch.changes.reduce((stat, { path, value }) => withToolValue(stat, path, value), working)
+          const access = await checkToolModuleAccess(gameId, before, name)
+          if (!access.allowed) return `模块「${name}」当前未挂载（未满足世界书条件 when: ${access.conditionText}），请先前往对应地点或满足条件。`
+          const stat = structuredClone(before)
+          const result = await execute(params, { gameId, stat, pending: Boolean(batch.id) })
+          if (typeof result === 'string') return result
+          const revision = ++modelToolSequence
+          const draftId = batch.id ?? `${Date.now()}-${revision}`
+          const changes = new Map(batch.changes.map(change => [JSON.stringify(change.path), change]))
+          collectToolChanges(before, stat, changes)
+          const draft = { gameId, id: draftId, revision, baseTurn: state.turn, baseVersion: state.textVersion, changes: [...changes.values()] }
+          if (!await isCurrent()) return '本轮已变化，操作未提交。'
+          try {
+            await tavern.saveGameData({ gameId, data: { ...saved, modelToolDraft: draft } })
+          } catch {
+            return '暂存写入失败，本次操作未提交。'
+          }
+          if (!await isCurrent()) return '本轮已变化，操作未提交。'
+          batch.id = draftId
+          batch.changes = draft.changes
+          const pendingCard = card => ({ ...card, data: { ...card.data, draftId, draftRevision: revision, settlement: 'pending' } })
+          return {
+            text: `待正式结算：${result.text} 以上为本次工具的计算结果，正式变量尚未确认。`,
+            ...(result.inlineCard ? { inlineCard: pendingCard(result.inlineCard) } : {}),
+            ...(result.inlineCards ? { inlineCards: result.inlineCards.map(pendingCard) } : {}),
+          }
+        }
+        // 同一局连续或并行调用以最后一笔成功暂存为基准。
+        const call = (modelToolCalls.get(gameId) ?? Promise.resolve()).then(run)
+          .catch(() => '读取本局状态失败，操作未提交。')
+        modelToolCalls.set(gameId, call)
+        try {
+          return await call
+        } finally {
+          if (modelToolCalls.get(gameId) === call) modelToolCalls.delete(gameId)
+        }
+      } })
     }
 
-    tavern.registerDynamicTool({
+    registerModelTool({
       name: 'clinic_brew',
       description: '回春医馆 · 药炉煎药/施针疗伤',
-      async execute(params = {}, execCtx = {}) {
-        const gameId = String(execCtx?.gameId || execCtx?.agent?.session?.id || '').trim()
-        const { stat, denied } = await checkAccess(gameId, 'clinic_brew')
-        if (denied) return denied
+      execute(params, { stat }) {
         const mode = String(params.mode || 'heal')
         const h = stat.侠客
         const bag = stat.行囊 || (stat.行囊 = {})
@@ -1415,9 +1508,8 @@ export function apply(ctx) {
           h.气血 = Number(h.气血上限) || 120
           h.内力 = Number(h.内力上限) || 80
           h.伤势 = '完好'
-          await persistScratch(gameId, stat)
           return {
-            text: `回春医馆施针疗伤完毕：花费 ${cost} 两银子（余 ${h.银两} 两），气血与内力已回满，伤势尽复！`,
+            text: `回春医馆施针花费 ${cost} 两银子（余 ${h.银两} 两），气血与内力回满，伤势转为完好。`,
             inlineCard: {
               kind: 'dsh-card-jinyong2-mvp/receipt',
               anchor: '施针|疗伤|伤势|气血|回春医馆',
@@ -1437,9 +1529,8 @@ export function apply(ctx) {
         h.银两 -= cost
         const bonus = Math.random() < 0.35 ? 2 : 1
         bag[pill] = (Number(bag[pill]) || 0) + bonus
-        await persistScratch(gameId, stat)
         return {
-          text: `药炉煎制成功：花费 ${cost} 两银子，成药【${pill}×${bonus}】${bonus > 1 ? '（火候绝佳，额外多成一剂！）' : ''}，当前银两 ${h.银两} 两，行囊现有 ${pill}×${bag[pill]}。`,
+          text: `药炉煎制花费 ${cost} 两银子，成药【${pill}×${bonus}】${bonus > 1 ? '（火候绝佳，额外多成一剂！）' : ''}，结算后余银 ${h.银两} 两，行囊 ${pill}×${bag[pill]}。`,
           inlineCard: {
             kind: 'dsh-card-jinyong2-mvp/receipt',
             anchor: `${pill}|药炉|成药|煎制`,
@@ -1456,18 +1547,15 @@ export function apply(ctx) {
       },
     })
 
-    tavern.registerDynamicTool({
+    registerModelTool({
       name: 'shop',
       description: '衡阳市集/医馆买卖',
-      async execute(params = {}, execCtx = {}) {
-        const gameId = String(execCtx?.gameId || execCtx?.agent?.session?.id || '').trim()
-        const { stat, denied } = await checkAccess(gameId, 'shop')
-        if (denied) return denied
+      execute(params, { stat, pending }) {
         const action = String(params.action || 'list')
         const bag = stat.行囊 || (stat.行囊 = {})
         if (action === 'list') {
           const lines = Object.entries(SHOP_CATALOG).map(([k, v]) => `- ${k}（${v.price}两）：${v.label || v.desc}`)
-          return `货单（当前银两：${stat.侠客?.银两 ?? 0} 两）：\n${lines.join('\n')}`
+          return `货单（${pending ? '待结算余银' : '当前银两'}：${stat.侠客?.银两 ?? 0} 两）：\n${lines.join('\n')}`
         }
         const item = String(params.item || '').trim()
         const qty = Math.max(1, Math.min(10, Number(params.quantity) || 1))
@@ -1479,9 +1567,8 @@ export function apply(ctx) {
           if (silver < total) return `银两不足：购入 ${item}×${qty} 需 ${total} 两，当前仅余 ${silver} 两。`
           stat.侠客.银两 = silver - total
           bag[item] = (Number(bag[item]) || 0) + qty
-          await persistScratch(gameId, stat)
           return {
-            text: `交易成功：花费 ${total} 两购入【${item}×${qty}】，余银 ${stat.侠客.银两} 两。`,
+            text: `花费 ${total} 两购入【${item}×${qty}】，结算后余银 ${stat.侠客.银两} 两，行囊 ${item}×${bag[item]}。`,
             inlineCard: {
               kind: 'dsh-card-jinyong2-mvp/receipt',
               anchor: `${item}|银两|购入`,
@@ -1501,9 +1588,8 @@ export function apply(ctx) {
         const gain = Math.max(1, Math.floor(info.price * 0.5)) * qty
         bag[item] = owned - qty
         stat.侠客.银两 = (Number(stat.侠客?.银两) || 0) + gain
-        await persistScratch(gameId, stat)
         return {
-          text: `出售成功：卖出【${item}×${qty}】得银 ${gain} 两，当前银两 ${stat.侠客.银两} 两。`,
+          text: `卖出【${item}×${qty}】得银 ${gain} 两，结算后余银 ${stat.侠客.银两} 两，行囊 ${item}×${bag[item]}。`,
           inlineCard: {
             kind: 'dsh-card-jinyong2-mvp/receipt',
             anchor: `${item}|卖出|银两`,
@@ -1519,13 +1605,10 @@ export function apply(ctx) {
       },
     })
 
-    tavern.registerDynamicTool({
+    registerModelTool({
       name: 'martial',
       description: '武学研习与查阅 [dsht-武学]',
-      async execute(params = {}, execCtx = {}) {
-        const gameId = String(execCtx?.gameId || execCtx?.agent?.session?.id || '').trim()
-        const { stat, denied } = await checkAccess(gameId, 'martial')
-        if (denied) return denied
+      async execute(params, { gameId, stat }) {
         const action = String(params.action || 'learn')
         const martialMap = await loadMartialCatalogFromWorldbook(gameId)
         const skill = String(params.skill_name || '').trim()
@@ -1559,7 +1642,6 @@ export function apply(ctx) {
           if (info.hpBonus) { stat.侠客.气血上限 = (Number(stat.侠客.气血上限) || 120) + info.hpBonus; stat.侠客.气血 = stat.侠客.气血上限 }
           stat.侠客.内力上限 = (Number(stat.侠客.内力上限) || 80) + (info.mpBonus || 25)
           stat.侠客.内力 = stat.侠客.内力上限
-          await persistScratch(gameId, stat)
           cards.push({
             kind: 'dsh-card-jinyong2-mvp/receipt',
             anchor: `${skill}|心法|内功`,
@@ -1578,13 +1660,12 @@ export function apply(ctx) {
             },
           })
           return {
-            text: `内功大进！已改修【${skill}】，内力上限升至 ${stat.侠客.内力上限}。\n\n武学风味（供正文演绎）：\n${info.body}`,
+            text: `改修【${skill}】，内力上限升至 ${stat.侠客.内力上限}。\n\n武学风味（供正文演绎）：\n${info.body}`,
             inlineCards: cards,
           }
         }
         if (info.kind === '轻功') {
           arts.轻功 = `${skill}（1重）`
-          await persistScratch(gameId, stat)
           cards.push({
             kind: 'dsh-card-jinyong2-mvp/receipt',
             anchor: `${skill}|轻功|身法`,
@@ -1599,7 +1680,7 @@ export function apply(ctx) {
             },
           })
           return {
-            text: `身法大进！已习得轻功【${skill}】。\n\n武学风味（供正文演绎）：\n${info.body}`,
+            text: `研习轻功【${skill}】。\n\n武学风味（供正文演绎）：\n${info.body}`,
             inlineCards: cards,
           }
         }
@@ -1607,7 +1688,6 @@ export function apply(ctx) {
         const nextRank = Math.min(10, (Number(ext[skill]) || 0) + 1)
         ext[skill] = nextRank
         if (skill === '独孤九剑' && stat.剧情) stat.剧情.思过崖终局 = '结局A·独孤传人'
-        await persistScratch(gameId, stat)
         cards.push({
           kind: 'dsh-card-jinyong2-mvp/receipt',
           anchor: `${skill}|剑法|刀法|拳法`,
@@ -1625,19 +1705,16 @@ export function apply(ctx) {
           },
         })
         return {
-          text: `武学精进！${nextRank === 1 ? `成功习得【${skill}】（1重）` : `【${skill}】精进至第 ${nextRank} 重`}，后续战斗中可直接施展！\n\n武学风味（供正文演绎）：\n${info.body}`,
+          text: `研习【${skill}】至第 ${nextRank} 重。\n\n武学风味（供正文演绎）：\n${info.body}`,
           inlineCards: cards,
         }
       },
     })
 
-    tavern.registerDynamicTool({
+    registerModelTool({
       name: 'reward',
       description: '剧情银两、丹药或关键信物入账，自动在对应正文段落下方渲染武侠通告卡片',
-      async execute(params = {}, execCtx = {}) {
-        const gameId = String(execCtx?.gameId || execCtx?.agent?.session?.id || '').trim()
-        const { stat, denied } = await checkAccess(gameId, 'reward')
-        if (denied) return denied
+      execute(params, { stat }) {
         const silver = Math.max(0, Math.min(500, Math.round(Number(params.silver) || 0)))
         const item = String(params.item || '').trim()
         const qty = Math.max(1, Math.min(20, Math.round(Number(params.quantity) || 1)))
@@ -1668,7 +1745,6 @@ export function apply(ctx) {
             bag.金盆洗手帖 = 0
           }
         }
-        await persistScratch(gameId, stat)
         const title = silver > 0 && item
           ? `银两 ${silver} 两 · ${item}`
           : silver > 0 ? `银两 ${silver} 两` : `${item}${qty > 1 ? ` × ${qty}` : ''}`
@@ -1687,7 +1763,7 @@ export function apply(ctx) {
           ...sourceTail,
         ].filter(Boolean))).join('|')
         return {
-          text: `已入账：${effects.join('，')}${source ? `（来源：${source}）` : ''}。`,
+          text: `剧情入账：${effects.join('，')}${source ? `（来源：${source}）` : ''}。`,
           inlineCard: {
             kind: 'dsh-card-jinyong2-mvp/receipt',
             anchor: anchorCandidates,
@@ -1813,7 +1889,9 @@ export function apply(ctx) {
 
   tavern.handle('dsh-card-jinyong2-mvp/spend-xxd', async ({ gameId } = {}) => {
     if (!await isOwnGame(gameId)) throw new Error('非本人物卡对局')
-    const stat = await readWorkingStatData(gameId)
+    const state = await tavern.getTurnState({ gameId })
+    if (!state.settled || state.busy || isGameInTurn(gameId)) throw new Error('请等待本轮结算后再修习')
+    const stat = structuredClone(await readWorkingStatData(gameId, state))
     const h = stat.侠客 || (stat.侠客 = {})
     const arts = stat.武学 || (stat.武学 = { 内功: '无', 轻功: '无', 外功: {}, 外功熟练度: {} })
     const xxd = Number(h.修习点) || 0
@@ -1836,8 +1914,10 @@ export function apply(ctx) {
     h.气血上限 = (Number(h.气血上限) || 120) + hpGain
     h.内力 = h.内力上限
     h.气血 = h.气血上限
-    await persistScratch(gameId, stat)
-    await syncStatToOfficialMvu(gameId, stat)
+    if (!await syncStatToOfficialMvu(gameId, stat, { baseTurn: state.turn, baseVersion: state.textVersion })) {
+      return { ok: false, message: '修习未提交，修习点与内功以正式变量为准。' }
+    }
+    await tavern.publishState({ gameId, name: 'jy-state', data: { statData: stat } }).catch(() => {})
     return { ok: true, message: `耗费 1 修习点，【${baseName}】升至第 ${nextLv} 重！（气血上限 +${hpGain}，内力上限 +${mpGain}）`, statData: stat }
   })
 
@@ -2109,12 +2189,14 @@ export function apply(ctx) {
     }
   }
 
-  tavern.onTurnSettled(async ({ gameId, turn, textVersion }) => {
+  tavern.onTurnSettled(async ({ gameId, turn, textVersion, variables }) => {
     if (!await isOwnGame(gameId)) return
     const isCurrent = async () => {
       const state = await tavern.getTurnState({ gameId }).catch(() => null)
       return state?.turn === turn && state.textVersion === textVersion
     }
+    if (!await isCurrent()) return
+    await settleToolReceipts({ gameId, turn, textVersion, variables })
     if (!await isCurrent()) return
     const prevScratch = turnScratch.get(gameId)
     if (roamBuffer.get(gameId)?.baseTurn < turn) clearRoam(gameId)

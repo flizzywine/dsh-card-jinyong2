@@ -759,6 +759,12 @@ window.__ModuleLoader__.load({
   function ReceiptCard({ rc }) {
     if (!rc) return null
     const th = RECEIPT_THEMES[rc.kind] || RECEIPT_THEMES.martial
+    const receiptStatus = {
+      pending: '待结算',
+      matched: '已与本轮变量核对',
+      unconfirmed: '正式变量未确认',
+    }[rc.settlement]
+    const preview = rc.settlement === 'pending' || rc.settlement === 'unconfirmed'
     return h('div', {
       style: {
         margin: '12px 0', padding: '11px 14px', borderRadius: 12,
@@ -774,13 +780,13 @@ window.__ModuleLoader__.load({
               background: th.badgeBg, border: `1px solid ${th.badgeBorder}`, color: th.accent,
               whiteSpace: 'nowrap', letterSpacing: '0.04em',
             },
-          }, `${rc.icon || '✦'} ${rc.badge || '江湖通告'}`),
+          }, `${rc.icon || '✦'} ${receiptStatus || rc.badge || '江湖通告'}`),
           h('span', {
             style: {
               fontSize: 15, fontWeight: 800, color: '#fffbeb',
               fontFamily: '"STKaiti","Kaiti SC","Songti SC",serif', letterSpacing: '0.04em',
             },
-          }, rc.title)
+          }, preview ? `预计：${rc.title}` : rc.title)
         ),
         rc.subtitle && h('span', { style: { fontSize: 11.5, color: th.accent, opacity: 0.9 } }, rc.subtitle)
       ),

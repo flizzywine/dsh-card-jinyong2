@@ -329,7 +329,7 @@
           ],
           "keysecondary": [],
           "comment": "[dynamic_tool] 剧情银两与信物入账 (reward)",
-          "content": "when: 侠客.等级 >= 1\nmodule: reward\nui_ref: client.js#ReceiptCard\n---\n【非常驻场景模块已挂载：剧情银两与信物入账（module=\"reward\"）】\n当剧情中有 NPC 赠予主角银两、盘缠、丹药或关键信物（如母亲临别赠二十两盘缠、信使奉上金盆洗手帖、曲刘托付笑傲江湖曲谱）时，必须调用：\ninvoke_tool(module=\"reward\", params={\"silver\": 20, \"source\": \"母亲临别赠予的散碎银子\"})\n或 invoke_tool(module=\"reward\", params={\"item\": \"金盆洗手帖\", \"quantity\": 1, \"source\": \"衡山派信使奉帖\"})\n工具会硬结算入账，宿主会自动在对应正文段落下方渲染通告卡片（无需输出任何特殊标签）。",
+          "content": "when: 侠客.等级 >= 1\nmodule: reward\nui_ref: client.js#ReceiptCard\n---\n【非常驻场景模块已挂载：剧情银两与信物入账（module=\"reward\"）】\n当剧情中有 NPC 赠予主角银两、盘缠、丹药或关键信物（如母亲临别赠二十两盘缠、信使奉上金盆洗手帖、曲刘托付笑傲江湖曲谱）时，必须调用：\ninvoke_tool(module=\"reward\", params={\"silver\": 20, \"source\": \"母亲临别赠予的散碎银子\"})\n或 invoke_tool(module=\"reward\", params={\"item\": \"金盆洗手帖\", \"quantity\": 1, \"source\": \"衡山派信使奉帖\"})\n工具会计算本次入账并返回待正式结算的结果。正文自然描写确已发生的赠予，正式变量以本轮后台结算为准，宿主会渲染结算通告卡片。",
           "constant": false,
           "enabled": true,
           "order": 24,
