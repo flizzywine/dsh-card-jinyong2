@@ -87,14 +87,14 @@ async function setup(t) {
     return { api, tavern }
   }
   let mounted = mount()
-  const start = async (g, key = g.sessionId + '-4') => {
+  const start = async (g, key = g.sessionId + '-4', text = '走进客栈。') => {
     let sections
     const play = createPlayHandlers({
       str: value => String(value ?? ''),
       ctx: { get: () => ({
         async prompt({ sessionId, content }) {
           sections = await mounted.api.turnContext({ gameId: sessionId, turn: g.latest + 1, input: content[0].text })
-          const row = { ...current(sessionId), turn: g.latest + 1, key, variables: null }
+          const row = { ...current(sessionId), turn: g.latest + 1, key, text, variables: null }
           g.rows.set(++g.latest, row)
         }
       }) }
@@ -172,6 +172,10 @@ async function setup(t) {
     })).uiPanel,
     pluginFile: g => readFile(join(root, data.pathFor(g.chatId))),
     restart: () => { mounted = mount() },
+    async reopenSettled(g) {
+      current(g.sessionId).variables = await store.readJson(g.chatId + '-' + g.latest + '.json')
+      mounted = mount()
+    },
     getApi: () => mounted.api,
     getTavern: () => mounted.tavern,
     tool: (g, module, params) => tools.get('invoke_tool').execute(
@@ -496,6 +500,112 @@ test('插件重启仅从正式变量恢复漫游，未写入的差分不会回�
   assert.equal((await h.roam(a)).syncedMvu, true)
   h.restart()
   assert.equal(shown(await h.readState(a)), 40)
+})
+
+const hpPath = '/侠客/气血'
+const loseHealth = value => ({ op: 'delta', path: hpPath, value: -value })
+
+function setMedicineBaseline(g, hp) {
+  const stat = g.rows.get(3).variables.stat_data
+  Object.assign(stat.侠客, { 气血: hp, 气血上限: 120, 伤势: hp < 84 ? '负伤' : '完好' })
+  stat.行囊.金创药 = 2
+}
+
+async function assertHealthSettlement(h, g, result, hp, medicines = 1) {
+  assert.equal(result.receipt.status, 'updated', JSON.stringify(result.receipt.failures))
+  const change = result.receipt.changes.find(item => item.path === '/stat_data' + hpPath)
+  assert.equal(change?.after, String(hp), JSON.stringify(result.receipt.changes))
+  const saved = g.rows.get(4).variables.stat_data
+  assert.equal(saved.侠客.气血, hp)
+  assert.equal(saved.行囊.金创药, medicines)
+  await h.notify(g)
+  await waitFor(async () => (await pluginState(h, g, 'jy-turn-ui'))?.textVersion === g.rows.get(4).key)
+  const published = (await pluginState(h, g, 'jy-state')).statData
+  assert.equal(published.侠客.气血, hp)
+  assert.equal(published.行囊.金创药, medicines)
+  await h.reopenSettled(g)
+  const reopened = (await h.readState(g)).statData
+  assert.equal(reopened.侠客.气血, hp)
+  assert.equal(reopened.行囊.金创药, medicines)
+}
+
+test('服药封顶后结算独立正文伤害，失败后同轮重试只扣一次药和气血', async t => {
+  for (const [initial, healed, final] of [[60, 115, 95], [90, 120, 100]]) {
+    await t.test(String(initial), async t => {
+      const h = await setup(t)
+      const { a } = h
+      setMedicineBaseline(a, initial)
+      const playerAction = await h.prepare(a, { kind: 'use_item', item: '金创药' })
+      assert.equal(playerAction.data.set[hpPath], healed)
+      await h.start(a, 'medicine-4', '服药后，退避时被门上断木划伤。')
+      const operations = [loseHealth(20)]
+      h.failOfficialSave = true
+      const first = await h.settle(a, { playerAction, operations, runModel: true })
+      assert.equal(first.variables.stat_data.侠客.气血, final)
+      assert.equal(a.rows.get(4).variables, null)
+      assert.equal(a.rows.get(3).variables.stat_data.侠客.气血, initial)
+      assert.equal(a.rows.get(3).variables.stat_data.行囊.金创药, 2)
+      h.failOfficialSave = false
+      h.restart()
+      const retried = await h.settle(a, { playerAction, operations })
+      await assertHealthSettlement(h, a, retried, final)
+    })
+  }
+})
+
+test('侧栏服药即时和延迟写入对正文伤害得到相同的正式结算', async t => {
+  for (const immediate of [true, false]) {
+    for (const [initial, healed, final] of [[60, 115, 95], [90, 120, 100], [120, 120, 100]]) {
+      await t.test(`${immediate ? '即时' : '延迟'} ${initial}`, async t => {
+        const h = await setup(t)
+        const { a } = h
+        h.allowImmediateWrite = immediate
+        setMedicineBaseline(a, initial)
+        const delta = { '/行囊/金创药': 1 }
+        if (initial !== healed) delta[hpPath] = healed
+        if (initial < 84) delta['/侠客/伤势'] = '完好'
+        const receipt = await h.call(a, 'record-roam-step', {
+          medicine: '金创药', log: '服药。', mvuDelta: delta,
+        })
+        assert.deepEqual(receipt, { ok: true, count: 1, syncedMvu: immediate })
+        assert.equal(a.rows.get(3).variables.stat_data.侠客.气血, immediate ? healed : initial)
+        assert.equal(a.rows.get(3).variables.stat_data.行囊.金创药, immediate ? 1 : 2)
+        assert.equal((await h.readState(a)).statData.侠客.气血, healed)
+        await h.start(a, 'sidebar-4', '服药后，退避时被门上断木划伤。')
+        const result = await h.settle(a, { operations: [loseHealth(20)] })
+        await assertHealthSettlement(h, a, result, final)
+      })
+    }
+  }
+})
+
+test('正文明确提交绝对气血终值时原样结算', async t => {
+  const h = await setup(t)
+  const { a } = h
+  setMedicineBaseline(a, 60)
+  const playerAction = await h.prepare(a, { kind: 'use_item', item: '金创药' })
+  await h.start(a, 'absolute-4', '服药之后另受新伤，最终气血为 78。')
+  const result = await h.settle(a, { playerAction, operations: [{ op: 'replace', path: hpPath, value: 78 }] })
+  await assertHealthSettlement(h, a, result, 78)
+})
+
+test('正式战报的伤害只扣一次，裸扣血 delta 无法区分战报复述与同值新伤', async t => {
+  for (const story of ['回想方才交锋时的伤，并未再次受伤。', '交锋结束后，被倾倒的木架砸伤。']) {
+    await t.test(story, async t => {
+      const h = await setup(t)
+      const { a } = h
+      setMedicineBaseline(a, 60)
+      const { activity } = await h.call(a, 'start-direct-battle', { enemy: { name: '江湖对手' } })
+      const { summary } = await h.call(a, 'resolve-activity', {
+        activityId: activity.activityId, resolution: { outcome: 'flee', playerHp: 35, rawLogs: ['最后一击造成 20 点伤害。'] },
+      })
+      const playerAction = await h.prepare(a, { ...summary, kind: 'battle_report' })
+      assert.equal(playerAction.data.set[hpPath], 35)
+      await h.start(a, 'report-4', story)
+      const result = await h.settle(a, { playerAction, operations: [loseHealth(20)] })
+      await assertHealthSettlement(h, a, result, 35, 2)
+    })
+  }
 })
 
 test('满血服金创药不覆盖模型同轮气血变化，仍扣药并写入声望', async t => {
