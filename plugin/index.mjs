@@ -35,6 +35,31 @@ const FALLBACK_LOCATION_META = {
   '衡阳·客栈': { areaType: '城镇安全区' },
 }
 
+const HEALTH_PATH = '/侠客/气血'
+
+function statPointer(path) {
+  return path?.replace(/^\/stat_data(?=\/|$)/, '')
+}
+
+function touchesHealth(path) {
+  const pointer = statPointer(path)
+  return pointer === '' || pointer === '/侠客' || pointer === HEALTH_PATH
+}
+
+function healthAfterMedicine(healed, { appliedOperations, llmOperations, toolOperations }) {
+  const touches = op => touchesHealth(op.path) || (op.op === 'move' && touchesHealth(op.from))
+  if (toolOperations.some(touches)) return healed
+  const writes = appliedOperations.filter(touches)
+  // 绝对值已经是候选终值；只对明确的扣血 delta 更换计算起点。
+  const proposals = llmOperations.filter(touches)
+  if (proposals.length === 1 && proposals[0].op === 'replace' &&
+      writes.length === 1 && writes[0].op === 'replace' && statPointer(writes[0].path) === HEALTH_PATH &&
+      Number.isFinite(writes[0].value)) return writes[0].value
+  if (!writes.every(op => statPointer(op.path) === HEALTH_PATH &&
+      op.op === 'delta' && Number.isFinite(op.value) && op.value < 0)) return healed
+  return writes.reduce((hp, op) => Number((hp + op.value).toPrecision(12)), healed)
+}
+
 const SHOP_CATALOG = {
   '金创药': { price: 15, kind: 'med', desc: '战斗中或行囊服用恢复 55 气血并止血' },
   '小还丹': { price: 25, kind: 'med', desc: '恢复 40 气血与 45 内力' },
@@ -300,13 +325,18 @@ export function apply(ctx) {
         classification: { '/jyPanelConsumptions': 'code' },
         async tick(mvuCtx) {
           const pa = mvuCtx?.playerAction
-          let setMap = (pa && pa.name === 'jianghu_action' && pa.data?.set) ? { ...pa.data.set } : null
+          const action = pa?.name === 'jianghu_action' ? pa.data : null
+          let setMap = action?.set ? { ...action.set } : null
+          let medicineHealth = action?.medicineHealth === true
           // 若玩家未点按钮而是直接在输入框打字发送，自动把静默累积的场景漫游状态差分并入官方 MVU
           if (!setMap && mvuCtx?.chatId && mvuCtx.branchId) {
             const buf = roamByChat.get(mvuCtx.chatId)
             if (buf?.branchId === mvuCtx.branchId && buf.targetTurn === mvuCtx.turn && Object.keys(buf.mvuSet).length) {
               const base = await tavern.getTurn({ gameId: buf.gameId, turn: buf.baseTurn }).catch(() => null)
-              if (atBase(buf, base) && roamByChat.get(mvuCtx.chatId) === buf) setMap = { ...buf.mvuSet }
+              if (atBase(buf, base) && roamByChat.get(mvuCtx.chatId) === buf) {
+                setMap = { ...buf.mvuSet }
+                medicineHealth = buf.medicineHealth === true
+              }
             }
           }
           const CANONICAL_LOCS = new Set([
@@ -328,6 +358,9 @@ export function apply(ctx) {
             return '衡阳城郊·荒林'
           }
           const root = mvuCtx.state || {}
+          if (medicineHealth && Number.isFinite(setMap?.[HEALTH_PATH])) {
+            setMap[HEALTH_PATH] = healthAfterMedicine(setMap[HEALTH_PATH], mvuCtx)
+          }
           const operations = []
           // 只有写入正式正文的行动会进入 tick；消费跟该版正文的 MVU 一起提交。
           if (pa?.name === 'jianghu_action' && pa.requestId && Array.isArray(pa.data?.panelIds) && pa.data.panelIds.length) {
@@ -618,8 +651,10 @@ export function apply(ctx) {
             const combinedSet = { ...pendingRoam?.mvuSet }
             const texts = []
             const prompts = []
+            let medicineHealth = pendingRoam?.medicineHealth === true
             for (const sub of actions) {
               const r = runSingleAction(stat, sub, mapNodes)
+              if (Object.hasOwn(r.set, HEALTH_PATH)) medicineHealth = sub.kind === 'use_item'
               Object.assign(combinedSet, r.set)
               texts.push(r.text)
               prompts.push(r.prompt)
@@ -628,11 +663,16 @@ export function apply(ctx) {
             await tavern.publishState({ gameId, name: 'jy-state', data: { statData: stat } }).catch(() => {})
             return {
               text: texts.join('随后'),
-              data: { kind: 'batch', set: combinedSet, ...consumption },
+              data: { kind: 'batch', set: combinedSet,
+                ...(medicineHealth && !actions.some(sub => sub.kind === 'battle_report') ? { medicineHealth } : {}),
+                ...consumption },
               prompt: `【本轮组合江湖行动已全部硬结算（共 ${texts.length} 项）】\n${prompts.map((s, i) => `${i + 1}. ${s}`).join('\n')}\n请在一轮连贯武侠正文中自然承接上述行动。`,
             }
           }
           const single = runSingleAction(stat, p, mapNodes)
+          const medicineHealth = Object.hasOwn(single.set, HEALTH_PATH)
+            ? p.kind === 'use_item'
+            : p.kind !== 'battle_report' && pendingRoam?.medicineHealth === true
           // 自动合并静默累积的场景漫游日志与状态差分，同时写入可见输入气泡 (mergedText) 与模型提示词 (mergedPrompt)
           const priorSet = !uncommittedAction && atBase(previousScratch, tsPrep) ? previousScratch.hardSet : null
           let mergedSet = { ...priorSet, ...single.set }
@@ -649,7 +689,7 @@ export function apply(ctx) {
           }
           turnScratch.set(gameId, { baseTurn, baseVersion: tsPrep?.textVersion, statData: stat, phase: 'in_turn', preparedAction: true, hardSet: mergedSet })
           await tavern.publishState({ gameId, name: 'jy-state', data: { statData: stat } }).catch(() => {})
-          return { text: mergedText, data: { kind: p.kind, set: mergedSet, ...consumption }, prompt: mergedPrompt }
+          return { text: mergedText, data: { kind: p.kind, set: mergedSet, ...(medicineHealth ? { medicineHealth } : {}), ...consumption }, prompt: mergedPrompt }
         },
       })
     } catch {}
@@ -1759,7 +1799,7 @@ export function apply(ctx) {
   }
 
   // 5. 浏览器侧 RPC
-  tavern.handle('dsh-card-jinyong2-mvp/record-roam-step', async ({ gameId, log, mvuDelta, finalLocation } = {}) => {
+  tavern.handle('dsh-card-jinyong2-mvp/record-roam-step', async ({ gameId, log, mvuDelta, finalLocation, medicine } = {}) => {
     if (!await isOwnGame(gameId)) return { ok: false }
     const state = await tavern.getTurnState({ gameId }).catch(() => null)
     if (!state?.turn || !state.textVersion || isGameInTurn(gameId)) return { ok: false, syncedMvu: false }
@@ -1795,6 +1835,11 @@ export function apply(ctx) {
     }
     const cleanLog = String(log || '').trim()
     if (cleanLog && buf.logs[buf.logs.length - 1] !== cleanLog) buf.logs.push(cleanLog)
+    if (Object.hasOwn(delta, HEALTH_PATH)) {
+      buf.medicineHealth = Object.hasOwn(SHOP_CATALOG, medicine) && SHOP_CATALOG[medicine].kind === 'med' &&
+        Object.hasOwn(delta, `/行囊/${medicine}`)
+    }
+    if (syncedMvu) buf.medicineHealth = false
     buf.mvuSet = syncedMvu ? {} : updates
     buf.ready = true
     turnScratch.set(gameId, { baseTurn: buf.baseTurn, baseVersion: buf.baseVersion, statData: stat, phase: 'idle' })

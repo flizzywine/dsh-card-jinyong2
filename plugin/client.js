@@ -1973,7 +1973,7 @@ window.__ModuleLoader__.load({
         if (nhp !== curHp) delta['/侠客/气血'] = nhp
         if (nmp !== curMp) delta['/侠客/内力'] = nmp
         if (injury !== hero.伤势) delta['/侠客/伤势'] = injury
-        const receipt = await ui.callHost('dsh-card-jinyong2-mvp/record-roam-step', { gameId, log: `服下【${item}】，气血恢复至 ${nhp}/${maxHp}`, mvuDelta: delta, finalLocation: curLoc }).catch(() => null)
+        const receipt = await ui.callHost('dsh-card-jinyong2-mvp/record-roam-step', { gameId, medicine: item, log: `服下【${item}】，气血恢复至 ${nhp}/${maxHp}`, mvuDelta: delta, finalLocation: curLoc }).catch(() => null)
         flash(receipt?.syncedMvu
           ? `💊 已服下【${item}】，气血 ${nhp}/${maxHp}${mpAdd ? ` · 内力 ${nmp}/${maxMp}` : ''}`
           : receipt?.ok ? `服用【${item}】待结算` : '服药请求未提交')
