@@ -11,6 +11,7 @@ if (!hostRoot) throw new Error('Set DSH_TAVERN_ROOT to the DSH Tavern source che
 const hostImport = path => import(pathToFileURL(resolve(hostRoot, path)).href)
 const { createTavernPluginApi } = await hostImport('tavern-plugin/lib/plugin-api.js')
 const { createPluginData } = await hostImport('tavern-plugin/lib/domain/plugin-data.js')
+const { createPluginMedia } = await hostImport('tavern-plugin/lib/domain/plugin-media.js')
 const { createProfileDataStore } = await hostImport('tavern-plugin/lib/profile-data-store.js')
 const { createMvuSettlementModule } = await hostImport('tavern-plugin/lib/domain/mvu-background-settlement.js')
 const { createPlayerActions } = await hostImport('tavern-plugin/lib/domain/player-actions.js')
@@ -46,6 +47,8 @@ async function setup(t) {
     return g.rows.get(g.latest)
   }
   const captures = []
+  const tools = new Map()
+  const media = createPluginMedia({ store })
   const fixture = { allowImmediateWrite: false, timeline: async g => ({ gameId: g.sessionId, chatId: g.chatId, branchId: g.branchId }) }
   function mount() {
     const api = createTavernPluginApi({
@@ -56,6 +59,7 @@ async function setup(t) {
       readTurnState: async id => ({ ...current(id), settled: !!current(id).variables }),
       readTurn: async (id, turn) => games.get(id).rows.get(turn) ?? null,
       readLatestSettledTurn: async id => games.get(id).notify ?? (current(id).variables ? current(id) : null),
+      readStreamingTurn: async id => current(id).turn + 1,
       currentKey: async (id, turn) => games.get(id).rows.get(turn)?.key ?? null,
       getTimeline: async id => fixture.timeline(games.get(id)),
       readVariables: async material => material.variables,
@@ -63,7 +67,15 @@ async function setup(t) {
         if (!fixture.allowImmediateWrite) throw new Error('Fixture: official immediate write unavailable')
         material.variables = variables
       },
-      data, media: { issue: async () => {} }
+      data: { ...data, async saveGame(input) {
+        if (fixture.failPluginWrite) throw new Error('Fixture: plugin write failed')
+        await fixture.beforePluginWrite?.(input)
+        await data.saveGame(input)
+        if (fixture.failPluginAck) throw new Error('Fixture: plugin write acknowledgement lost')
+      } },
+      media,
+      tools: { register: definition => tools.set(definition.name, definition) },
+      worldBooks: { read: async () => ({ entries }) }
     })
     const tavern = Object.create(api.service, { ctx: { value: { fiber: { name } } } })
     apply({ tavern })
@@ -108,7 +120,7 @@ async function setup(t) {
     const result = runModel
       ? await mvu.settleVariables(input)
       : await mvu.resumeVariables({ ...input, submission: { operations } })
-    if (['updated', 'empty', 'unchanged'].includes(result.receipt.status)) {
+    if (!fixture.failOfficialSave && ['updated', 'empty', 'unchanged'].includes(result.receipt.status)) {
       const path = g.chatId + '-' + row.turn + '.json'
       await store.writeJson(path, result.variables)
       row.variables = await store.readJson(path)
@@ -150,6 +162,12 @@ async function setup(t) {
     restart: () => { mounted = mount() },
     getApi: () => mounted.api,
     getTavern: () => mounted.tavern,
+    tool: (g, module, params) => tools.get('invoke_tool').execute(
+      { module, params }, { agent: { session: { id: g.sessionId } } }
+    ),
+    receipts: g => mounted.tavern.list({ gameId: g.sessionId }),
+    streamed: g => media.listStreaming({ sessionId: g.sessionId, turn: g.latest + 1 }),
+    train: g => mounted.api.callHandler(name + '/spend-xxd', { gameId: g.sessionId }),
     roam: g => mounted.api.callHandler(name + '/record-roam-step', {
       gameId: g.sessionId, log: '在客栈花费 10 两', mvuDelta: { '/侠客/银两': 40 }, finalLocation: '衡阳·客栈'
     })
@@ -160,6 +178,20 @@ const silver = variables => variables.stat_data.侠客.银两
 const shown = view => view.statData.侠客.银两
 const pluginState = (h, g, event) => h.getApi().pluginState(g.sessionId, name, event)
 const shadow = (h, g) => h.data.readGame({ chatId: g.chatId, owner: name })
+const buy = (h, g) => h.tool(g, 'shop', { action: 'buy', item: '金创药' })
+function openShop(g) {
+  const stat = g.rows.get(3).variables.stat_data
+  Object.assign(stat.位置, { 当前地点: '衡阳·回春医馆', 区域类型: '城镇安全区' })
+  stat.行囊.金创药 = 1
+  return stat
+}
+
+function purchaseOperations(silver, quantity) {
+  return [
+    { op: 'replace', path: '/侠客/银两', value: silver },
+    { op: 'replace', path: '/行囊/金创药', value: quantity },
+  ]
+}
 
 async function waitFor(check) {
   for (let i = 0; i < 100; i++) {
@@ -168,6 +200,154 @@ async function waitFor(check) {
   }
   assert.fail('timed out waiting for plugin publication')
 }
+
+test('商店两笔购买按待结算数值累加，只有核对正式变量后才确认两张回执', async t => {
+  const h = await setup(t)
+  const { a } = h
+  const base = openShop(a)
+  const [first, second] = await Promise.all([buy(h, a), buy(h, a)])
+  assert.match(first, /待正式结算.*余银 35.*金创药×2/)
+  assert.match(second, /待正式结算.*余银 20.*金创药×3/)
+  assert.match(await h.tool(a, 'shop', { action: 'list' }), /待结算余银：20/)
+  assert.deepEqual(h.streamed(a).map(card => card.data.settlement), ['pending', 'pending'])
+  assert.equal(await pluginState(h, a, 'jy-state'), null)
+  assert.deepEqual([base.侠客.银两, base.行囊.金创药], [50, 1])
+  assert.equal(shown(await h.readState(a)), 50)
+  await h.start(a)
+  await h.settle(a, { operations: purchaseOperations(20, 3), runModel: true })
+  await h.notify(a)
+  await waitFor(async () => (await h.receipts(a)).filter(card => card.data.settlement === 'matched').length === 2)
+  const outcome = a.rows.get(4).variables.stat_data
+  assert.deepEqual([outcome.侠客.银两, outcome.行囊.金创药], [20, 3])
+  h.restart()
+  assert.equal(shown(await h.readState(a)), 20)
+  assert.deepEqual((await h.receipts(a)).map(card => card.data.settlement), ['matched', 'matched'])
+})
+
+test('模型仍可出售，可信玩家购买仍按原行动入口写入', async t => {
+  const h = await setup(t)
+  const { a, b } = h
+  openShop(a)
+  openShop(b)
+  const sale = await h.tool(a, 'shop', { action: 'sell', item: '金创药' })
+  assert.match(sale, /待正式结算.*余银 57.*金创药×0/)
+  const playerAction = await h.prepare(b, { kind: 'shop_buy', item: '金创药' })
+  await h.start(a)
+  await h.start(b)
+  await h.settle(a, { operations: purchaseOperations(57, 0) })
+  await h.notify(a)
+  await waitFor(async () => (await h.receipts(a))[0]?.data.settlement === 'matched')
+  const purchase = await h.settle(b, { playerAction })
+  assert.equal(purchase.receipt.status, 'updated')
+  assert.equal(silver(purchase.variables), 65)
+  assert.equal(purchase.variables.stat_data.行囊.金创药, 2)
+})
+
+for (const scenario of ['后台没有提交交易', '只提交银两', '正式写入失败']) {
+  test(`商店回执在${scenario}时不确认成功`, async t => {
+    const h = await setup(t)
+    const { a } = h
+    openShop(a)
+    assert.match(await buy(h, a), /待正式结算/)
+    await h.start(a)
+    h.failOfficialSave = scenario === '正式写入失败'
+    const operations = scenario === '后台没有提交交易' ? []
+      : scenario === '只提交银两' ? purchaseOperations(35, 2).slice(0, 1) : purchaseOperations(35, 2)
+    await h.settle(a, { operations })
+    await h.notify(a)
+    await waitFor(async () => (await h.receipts(a))[0]?.data.settlement === 'unconfirmed')
+    const actual = (a.rows.get(4).variables ?? a.rows.get(3).variables).stat_data
+    assert.deepEqual([actual.侠客.银两, actual.行囊.金创药], [scenario === '只提交银两' ? 35 : 50, 1])
+    h.restart()
+    assert.equal(shown(await h.readState(a)), actual.侠客.银两)
+    assert.equal((await h.receipts(a))[0].data.settlement, 'unconfirmed')
+  })
+}
+
+test('插件第二笔写入异常时没有新增回执，也不扣掉余银或覆盖第一笔暂存', async t => {
+  const h = await setup(t)
+  const { a } = h
+  openShop(a)
+  assert.match(await buy(h, a), /待正式结算.*余银 35/)
+  const saved = await shadow(h, a)
+  h.failPluginWrite = true
+  assert.match(await buy(h, a), /暂存写入失败.*未提交/)
+  assert.deepEqual(await shadow(h, a), saved)
+  assert.equal(h.streamed(a).length, 1)
+  h.failPluginWrite = false
+  assert.match(await buy(h, a), /待正式结算.*余银 20.*金创药×3/)
+  h.restart()
+  assert.equal(shown(await h.readState(a)), 50)
+  assert.match(await buy(h, a), /待正式结算.*余银 35.*金创药×2/)
+})
+
+test('插件写入后确认丢失，下一笔只重算已经收到回执的购买', async t => {
+  const h = await setup(t)
+  const { a } = h
+  openShop(a)
+  assert.match(await buy(h, a), /待正式结算.*余银 35/)
+  h.failPluginAck = true
+  assert.match(await buy(h, a), /暂存写入失败.*未提交/)
+  assert.equal(h.streamed(a).length, 1)
+  h.failPluginAck = false
+  assert.match(await buy(h, a), /待正式结算.*余银 20.*金创药×3/)
+  await h.start(a)
+  await h.settle(a, { operations: purchaseOperations(20, 3) })
+  await h.notify(a)
+  await waitFor(async () => (await h.receipts(a)).filter(card => card.data.settlement === 'matched').length === 2)
+})
+
+test('医馆和剧情入账共用真实的待结算与暂存失败回执', async t => {
+  const h = await setup(t)
+  const { a } = h
+  const stat = openShop(a)
+  stat.侠客.气血 = 60
+  assert.match(await h.tool(a, 'clinic_brew', { mode: 'heal' }), /待正式结算.*余 38 两/)
+  h.failPluginWrite = true
+  assert.match(await h.tool(a, 'reward', { silver: 20 }), /暂存写入失败.*未提交/)
+  assert.equal(h.streamed(a).length, 1)
+  assert.equal(stat.侠客.气血, 60)
+  h.failPluginWrite = false
+  assert.match(await h.tool(a, 'reward', { silver: 20 }), /待正式结算.*当前共 58 两/)
+  assert.equal(shown(await h.readState(a)), 50)
+})
+
+test('暂存写入期间回退换分支时，旧购买不生成回执也不进入新分支预算', async t => {
+  const h = await setup(t)
+  const { a } = h
+  openShop(a)
+  const entered = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  h.beforePluginWrite = async () => {
+    entered.resolve()
+    await resume.promise
+  }
+  const buying = buy(h, a)
+  await entered.promise
+  a.branchId = 'new-branch'
+  await h.getApi().timelineChanged(a.sessionId, { kind: 'rollback', turn: 3 })
+  resume.resolve()
+  assert.match(await buying, /本轮已变化.*未提交/)
+  assert.equal(h.streamed(a).length, 0)
+  assert.match(await buy(h, a), /待正式结算.*余银 35/)
+})
+
+test('直接修习的成功回执以正式写入为准，失败不广播也不扣点', async t => {
+  const h = await setup(t)
+  const { a } = h
+  const stat = a.rows.get(3).variables.stat_data
+  stat.侠客.修习点 = 1
+  stat.武学.内功 = '吐纳心法（1重）'
+  const failed = await h.train(a)
+  assert.equal(failed.ok, false)
+  assert.match(failed.message, /未提交/)
+  assert.equal(stat.侠客.修习点, 1)
+  assert.equal(await pluginState(h, a, 'jy-state'), null)
+  h.allowImmediateWrite = true
+  assert.equal((await h.train(a)).ok, true)
+  assert.equal(a.rows.get(3).variables.stat_data.侠客.修习点, 0)
+  assert.equal(a.rows.get(3).variables.stat_data.武学.内功, '吐纳心法（2重）')
+})
 
 test('同轮 A 有待结算漫游差分，B 结算和重开时保持独立，A 的差分仍落盘', async t => {
   const h = await setup(t)
