@@ -168,7 +168,6 @@ export function apply(ctx) {
   const turnScratch = new Map() // gameId -> 本轮工作变量、正文基线及行动来源
   const roamBuffer = new Map() // gameId -> 本轮漫游日志和待写入的差分
   const roamByChat = new Map() // 宿主结算按 chatId 定位，两张表引用同一个缓冲记录
-  const consumedPanelsByGame = new Map() // gameId -> { [panelId]: actedTurn }
   const pendingActivities = new Map()
   const recentActivityByGame = new Map()
   const modelToolCalls = new Map()
@@ -196,24 +195,8 @@ export function apply(ctx) {
   })
   tavern.onGameRemoved?.(({ gameId }) => clearWorkingTurn(gameId))
 
-  async function readConsumedPanels(gameId) {
-    if (!gameId) return {}
-    if (consumedPanelsByGame.has(gameId)) return consumedPanelsByGame.get(gameId)
-    const saved = await tavern.readGameData({ gameId }).catch(() => null)
-    const map = (saved?.consumedPanels && typeof saved.consumedPanels === 'object') ? { ...saved.consumedPanels } : {}
-    consumedPanelsByGame.set(gameId, map)
-    return map
-  }
-
-  async function markPanelConsumed(gameId, panelId, targetTurn) {
-    const id = String(panelId || '').trim()
-    if (!gameId || !id) return
-    const map = await readConsumedPanels(gameId)
-    const nextTurn = Math.max(1, Number(targetTurn) || 1)
-    map[id] = nextTurn
-    consumedPanelsByGame.set(gameId, map)
-    const prev = (await tavern.readGameData({ gameId }).catch(() => null)) || {}
-    await tavern.saveGameData({ gameId, data: { ...prev, consumedPanels: map } }).catch(() => {})
+  function panelConsumptions(statData) {
+    return Array.isArray(statData?.jyPanelConsumptions) ? statData.jyPanelConsumptions : []
   }
 
   function applyPointerSet(stat, setMap) {
@@ -259,38 +242,22 @@ export function apply(ctx) {
     if (atBase(cached, ts) && (cached.phase === 'in_turn' || (roam?.ready && atBase(roam, ts)))) {
       return cached.statData
     }
-    if (cached?.phase === 'in_turn' && cached.baseTurn + 1 === turn && cached.baseTurn > 0) {
+    if (!ts?.settled && cached?.phase === 'in_turn' && cached.baseTurn + 1 === turn && cached.baseTurn > 0) {
       const base = await tavern.getTurn({ gameId, turn: cached.baseTurn }).catch(() => null)
       if (atBase(cached, base) && turnScratch.get(gameId) === cached) return cached.statData
     }
 
-    let stat = null
-    const saved = await tavern.readGameData({ gameId }).catch(() => null)
-    // 若本轮 MVU 结算报错导致官方未落盘，但本轮存在硬规则兜底状态（hardFallbackTurn === turn），优先使用硬规则状态，绝不倒退回旧状态
-    if (saved?.statData && Number(saved.hardFallbackTurn) === turn) {
-      stat = JSON.parse(JSON.stringify(saved.statData))
+    // 旧版 gameData.statData 没有正文版本，不能确认属于当前剧情线。
+    let official = ts?.variables?.stat_data
+    for (let t = turn; !official && t >= 1; t--) {
+      const rec = await tavern.getTurn({ gameId, turn: t }).catch(() => null)
+      if (!rec?.textVersion || (t === turn && rec.textVersion !== ts.textVersion)) continue
+      official = rec.variables?.stat_data
     }
-    if (!stat) {
-      // 从当前轮向前找最近一轮已落盘的 MVU stat_data，绝不在中后期退回初始茅屋状态
-      for (let t = turn; t >= 1; t--) {
-        const rec = await tavern.getTurn({ gameId, turn: t }).catch(() => null)
-        if (rec?.variables?.stat_data) {
-          stat = JSON.parse(JSON.stringify(rec.variables.stat_data))
-          break
-        }
-      }
-    }
-    if (!stat) {
-      stat = saved?.statData ? JSON.parse(JSON.stringify(saved.statData)) : JSON.parse(JSON.stringify(DEFAULT_STAT_DATA))
-    }
-    if (turn <= 1 || stat !== DEFAULT_STAT_DATA) {
-      // 兼容旧存档地点名：衡阳·回雁客栈 -> 衡阳·客栈
-      if (stat?.位置?.当前地点 === '衡阳·回雁客栈') stat.位置.当前地点 = '衡阳·客栈'
-      if (stat?.位置?.当前地点 === '衡阳·回雁客栈二楼') stat.位置.当前地点 = '衡阳·客栈二楼'
-      if (turnScratch.get(gameId) === previous) {
-        turnScratch.set(gameId, { baseTurn: turn, baseVersion: ts?.textVersion, statData: stat, phase: 'idle' })
-      }
-    }
+    const stat = structuredClone(official || DEFAULT_STAT_DATA)
+    // 兼容旧存档地点名。
+    if (stat.位置?.当前地点 === '衡阳·回雁客栈') stat.位置.当前地点 = '衡阳·客栈'
+    if (stat.位置?.当前地点 === '衡阳·回雁客栈二楼') stat.位置.当前地点 = '衡阳·客栈二楼'
     return stat
   }
 
@@ -300,8 +267,8 @@ export function apply(ctx) {
       const ts = await tavern.getTurnState({ gameId })
       if (!ts || !ts.settled || !ts.turn || !ts.textVersion || (expected && !atBase(expected, ts))) return false
       const rec = await tavern.getTurn({ gameId, turn: ts.turn }).catch(() => null)
-      if (rec?.textVersion !== ts.textVersion) return false
-      const curVars = (rec?.variables && typeof rec.variables === 'object') ? JSON.parse(JSON.stringify(rec.variables)) : {}
+      if (rec?.textVersion !== ts.textVersion || !rec.variables?.stat_data) return false
+      const curVars = structuredClone(rec.variables)
       curVars.stat_data = JSON.parse(JSON.stringify(statData))
       await tavern.setVariables({ gameId, turn: ts.turn, textVersion: ts.textVersion, variables: curVars })
       return true
@@ -310,8 +277,7 @@ export function apply(ctx) {
     }
   }
 
-  async function persistScratch(gameId, statData, { phase, hardRuledTurn, hardSet } = {}) {
-    const ts = await tavern.getTurnState({ gameId }).catch(() => null)
+  async function publishBattleScratch(gameId, statData, ts, { phase, hardSet }) {
     const turn = Number(ts?.turn) || 0
     const prevScratch = turnScratch.get(gameId)
     const nextPhase = phase || prevScratch?.phase || 'idle'
@@ -321,11 +287,8 @@ export function apply(ctx) {
       statData,
       phase: nextPhase,
       preparedAction: prevScratch?.preparedAction,
-      hardRuledTurn: hardRuledTurn ?? prevScratch?.hardRuledTurn,
       hardSet: hardSet ? { ...(prevScratch?.hardSet || {}), ...hardSet } : prevScratch?.hardSet,
     })
-    const prev = (await tavern.readGameData({ gameId }).catch(() => null)) || {}
-    await tavern.saveGameData({ gameId, data: { ...prev, statData } }).catch(() => {})
     await tavern.publishState({ gameId, name: 'jy-state', data: { statData } }).catch(() => {})
   }
 
@@ -334,6 +297,7 @@ export function apply(ctx) {
     try {
       tavern.registerMvuController({
         name: 'jinyong2-mvp-derived',
+        classification: { '/jyPanelConsumptions': 'code' },
         async tick(mvuCtx) {
           const pa = mvuCtx?.playerAction
           let setMap = (pa && pa.name === 'jianghu_action' && pa.data?.set) ? { ...pa.data.set } : null
@@ -365,6 +329,15 @@ export function apply(ctx) {
           }
           const root = mvuCtx.state || {}
           const operations = []
+          // 只有写入正式正文的行动会进入 tick；消费跟该版正文的 MVU 一起提交。
+          if (pa?.name === 'jianghu_action' && pa.requestId && Array.isArray(pa.data?.panelIds) && pa.data.panelIds.length) {
+            const previous = panelConsumptions(root).filter(item => !pa.data.panelIds.includes(item?.panelId))
+            operations.push({
+              op: Object.hasOwn(root, 'jyPanelConsumptions') ? 'replace' : 'add',
+              path: '/jyPanelConsumptions',
+              value: [...previous, ...pa.data.panelIds.map(panelId => ({ panelId, turn: mvuCtx.turn, requestId: pa.requestId }))],
+            })
+          }
           const curLocVal = root?.位置?.当前地点
           // 无论本轮是否来自玩家行动，只要 MVU 写入了枚举表之外的野地名，强制压缩回 9 个标准枚举值之一
           if (curLocVal && !CANONICAL_LOCS.has(curLocVal)) {
@@ -632,29 +605,34 @@ export function apply(ctx) {
           if (uncommittedAction) applyPointerSet(stat, pendingRoam?.mvuSet)
           const { nodes: mapNodes } = await loadMapFromWorldbook(gameId, stat)
           const p = payload || {}
-          if (p.kind === 'batch' && Array.isArray(p.actions) && p.actions.length) {
+          const batch = p.kind === 'batch' && Array.isArray(p.actions) && p.actions.length
+          const actions = batch ? p.actions.slice(0, 6) : [p]
+          const requestedPanels = new Set(actions.flatMap(action => Array.isArray(action?.panelIds) && action.kind === 'battle_report'
+            ? action.panelIds
+            : [action?.panelId]).filter(id => typeof id === 'string' && id))
+          const panelIds = requestedPanels.size
+            ? Object.keys((await loadUiPanelsFromWorldbook(gameId)).panels).filter(id => requestedPanels.has(id))
+            : []
+          const consumption = panelIds.length ? { panelIds } : {}
+          if (batch) {
             const combinedSet = { ...pendingRoam?.mvuSet }
             const texts = []
             const prompts = []
-            for (const sub of p.actions.slice(0, 6)) {
+            for (const sub of actions) {
               const r = runSingleAction(stat, sub, mapNodes)
               Object.assign(combinedSet, r.set)
               texts.push(r.text)
               prompts.push(r.prompt)
             }
-            for (const sub of p.actions.slice(0, 6)) {
-              if (sub?.panelId) await markPanelConsumed(gameId, sub.panelId, baseTurn + 1)
-            }
-            turnScratch.set(gameId, { baseTurn, baseVersion: tsPrep?.textVersion, statData: stat, phase: 'in_turn', preparedAction: true, hardRuledTurn: baseTurn + 1, hardSet: combinedSet })
+            turnScratch.set(gameId, { baseTurn, baseVersion: tsPrep?.textVersion, statData: stat, phase: 'in_turn', preparedAction: true, hardSet: combinedSet })
             await tavern.publishState({ gameId, name: 'jy-state', data: { statData: stat } }).catch(() => {})
             return {
               text: texts.join('随后'),
-              data: { kind: 'batch', set: combinedSet },
+              data: { kind: 'batch', set: combinedSet, ...consumption },
               prompt: `【本轮组合江湖行动已全部硬结算（共 ${texts.length} 项）】\n${prompts.map((s, i) => `${i + 1}. ${s}`).join('\n')}\n请在一轮连贯武侠正文中自然承接上述行动。`,
             }
           }
           const single = runSingleAction(stat, p, mapNodes)
-          if (p.panelId) await markPanelConsumed(gameId, p.panelId, baseTurn + 1)
           // 自动合并静默累积的场景漫游日志与状态差分，同时写入可见输入气泡 (mergedText) 与模型提示词 (mergedPrompt)
           const priorSet = !uncommittedAction && atBase(previousScratch, tsPrep) ? previousScratch.hardSet : null
           let mergedSet = { ...priorSet, ...single.set }
@@ -669,9 +647,9 @@ export function apply(ctx) {
             }
             pendingRoam.targetTurn = baseTurn + 1
           }
-          turnScratch.set(gameId, { baseTurn, baseVersion: tsPrep?.textVersion, statData: stat, phase: 'in_turn', preparedAction: true, hardRuledTurn: baseTurn + 1, hardSet: mergedSet })
+          turnScratch.set(gameId, { baseTurn, baseVersion: tsPrep?.textVersion, statData: stat, phase: 'in_turn', preparedAction: true, hardSet: mergedSet })
           await tavern.publishState({ gameId, name: 'jy-state', data: { statData: stat } }).catch(() => {})
-          return { text: mergedText, data: { kind: p.kind, set: mergedSet }, prompt: mergedPrompt }
+          return { text: mergedText, data: { kind: p.kind, set: mergedSet, ...consumption }, prompt: mergedPrompt }
         },
       })
     } catch {}
@@ -1376,21 +1354,20 @@ export function apply(ctx) {
   }
 
   async function matchUiPanelForState(gameId, statData, currentTurn = 1) {
-    const [{ panels }, consumed] = await Promise.all([
-      loadUiPanelsFromWorldbook(gameId),
-      readConsumedPanels(gameId),
-    ])
-    const curT = Number(currentTurn) || 1
+    const { panels } = await loadUiPanelsFromWorldbook(gameId)
     const matched = Object.values(panels)
-      .filter(p => {
-        if (!p.options.length || !p.when) return false
-        // 已执行过的抉择面板在本轮及之后永不再弹（即使该轮 MVU 结算报错）；若玩家回退到更早轮次则自动恢复
-        const consumedAt = Number(consumed[p.id])
-        if (Number.isFinite(consumedAt) && consumedAt > 0 && curT >= consumedAt) return false
-        return evalConditionExpr(statData, p.when)
-      })
+      .filter(panel => panel.options.length && panel.when && evalConditionExpr(statData, panel.when))
       .sort((a, b) => (b.priority || 10) - (a.priority || 10))
-    return matched[0] || null
+    for (const panel of matched) {
+      const receipt = panelConsumptions(statData).find(item => item?.panelId === panel.id)
+      if (receipt?.requestId && Number.isSafeInteger(receipt.turn) && receipt.turn > 0 && receipt.turn <= currentTurn) {
+        // 后续快照可能保留更早的消费。只有该轮当前正文的正式快照也确认它，才隐藏面板。
+        const origin = await tavern.getTurn({ gameId, turn: receipt.turn }).catch(() => null)
+        if (origin?.textVersion && panelConsumptions(origin.variables?.stat_data).some(item => isDeepStrictEqual(item, receipt))) continue
+      }
+      return panel
+    }
+    return null
   }
 
   // 4.4 通过宿主统一万能工具 invoke_tool 注册非常驻场景模块（clinic_brew / shop / martial / reward）
@@ -1847,7 +1824,9 @@ export function apply(ctx) {
 
   tavern.handle('dsh-card-jinyong2-mvp/start-direct-battle', async ({ gameId, enemy: enemyArg, panelId } = {}) => {
     if (!await isOwnGame(gameId)) throw new Error('非本人物卡对局')
-    const stat = await readWorkingStatData(gameId)
+    const state = await tavern.getTurnState({ gameId })
+    if (!state.settled || !state.textVersion || state.busy) throw new Error('请等待本轮结算后再开始交锋')
+    const stat = await readWorkingStatData(gameId, state)
     const martialMap = await loadMartialCatalogFromWorldbook(gameId)
     const fighter = buildFighterFromStat(stat, martialMap)
     const hp = Math.max(50, Math.min(400, Number(enemyArg?.hp) || (90 + fighter.realmLevel * 22)))
@@ -1880,6 +1859,8 @@ export function apply(ctx) {
       activityId,
       kind: 'battle',
       direct: true,
+      baseTurn: state.turn,
+      baseVersion: state.textVersion,
       payload,
       resolve: () => {},
       reject: () => {},
@@ -1927,7 +1908,9 @@ export function apply(ctx) {
     if (!pending || pending.activityId !== activityId) throw new Error('该次交互已过期或已结算')
     pendingActivities.delete(gameId)
 
-    const stat = await readWorkingStatData(gameId)
+    const state = await tavern.getTurnState({ gameId }).catch(() => null)
+    if (pending.direct && (!atBase(pending, state) || state.busy)) throw new Error('交锋所属正文已变化，请刷新后重试')
+    const stat = structuredClone(await readWorkingStatData(gameId, state))
     const h = stat.侠客
     const bag = stat.行囊 || (stat.行囊 = {})
     const res = resolution || {}
@@ -2113,28 +2096,21 @@ export function apply(ctx) {
       if (Number(used) > 0 && bag[k] !== undefined) mvuSet[`/行囊/${k}`] = bag[k]
     }
 
-    const summary = { kind: 'battle', outcome, outcomeLabel, rounds: res.rounds || 1, hpAfter: `${h.气血}/${h.气血上限}`, consumedItems: consumedText, logs, textReport, mvuSet }
+    const panelIds = pending.direct ? [
+      pending.payload.panelId,
+      /田伯光/.test(enemyName) && stat.剧情?.田伯光风波 && stat.剧情.田伯光风波 !== '未触发' ? 'tbg_choice' : '',
+      /虎/.test(enemyName) ? 'prologue_fight_tiger' : '',
+      /费彬/.test(enemyName) ? 'feibin_choice' : '',
+    ].filter(Boolean) : []
+    const summary = { kind: 'battle', outcome, outcomeLabel, rounds: res.rounds || 1, hpAfter: `${h.气血}/${h.气血上限}`, consumedItems: consumedText, logs, textReport, mvuSet, panelIds }
 
-    recentActivityByGame.set(gameId, summary)
     const tsNow = await tavern.getTurnState({ gameId }).catch(() => null)
+    if (pending.direct && (!atBase(pending, tsNow) || tsNow.busy)) throw new Error('交锋所属正文已变化，请刷新后重试')
+    recentActivityByGame.set(gameId, summary)
     const curTurnNow = Number(tsNow?.turn) || 1
-    // 无论后续 MVU 结算是否成功，触发本场战斗的剧情选择面板立刻标记为已消费，绝不成为僵尸 UI
-    if (pending.payload?.panelId) {
-      await markPanelConsumed(gameId, pending.payload.panelId, curTurnNow + (pending.direct ? 1 : 0))
-    }
-    if (/田伯光/.test(enemyName) && stat?.剧情?.田伯光风波 && stat.剧情.田伯光风波 !== '未触发') {
-      await markPanelConsumed(gameId, 'tbg_choice', curTurnNow + (pending.direct ? 1 : 0))
-    }
-    if (/虎/.test(enemyName)) {
-      await markPanelConsumed(gameId, 'prologue_fight_tiger', curTurnNow + (pending.direct ? 1 : 0))
-    }
-    if (/费彬/.test(enemyName)) {
-      await markPanelConsumed(gameId, 'feibin_choice', curTurnNow + (pending.direct ? 1 : 0))
-    }
     // 直入战斗结束立刻进入 in_turn 态，防止在 submitAction 发出前的 200ms 窗口内把战后新状态闪成旧轮的抉择卡！
-    await persistScratch(gameId, stat, {
+    await publishBattleScratch(gameId, stat, tsNow, {
       phase: pending.direct ? 'in_turn' : undefined,
-      hardRuledTurn: pending.direct ? curTurnNow + 1 : curTurnNow,
       hardSet: mvuSet,
     })
     await tavern.publishState({ gameId, name: 'jy-activity', data: null }).catch(() => {})
@@ -2193,14 +2169,13 @@ export function apply(ctx) {
     if (!await isOwnGame(gameId)) return
     const isCurrent = async () => {
       const state = await tavern.getTurnState({ gameId }).catch(() => null)
-      return state?.turn === turn && state.textVersion === textVersion
+      return Boolean(textVersion && state?.turn === turn && state.textVersion === textVersion)
     }
     if (!await isCurrent()) return
     await settleToolReceipts({ gameId, turn, textVersion, variables })
     if (!await isCurrent()) return
-    const prevScratch = turnScratch.get(gameId)
     if (roamBuffer.get(gameId)?.baseTurn < turn) clearRoam(gameId)
-    if (prevScratch?.baseTurn < turn || prevScratch?.hardRuledTurn === turn) turnScratch.delete(gameId)
+    if (turnScratch.get(gameId)?.baseTurn < turn) turnScratch.delete(gameId)
     const prevRoll = turnPlotRollByGame.get(gameId)
     turnPlotRollByGame.delete(gameId)
     const fresh = await readWorkingStatData(gameId)
@@ -2210,21 +2185,6 @@ export function apply(ctx) {
         const cdMap = repeatableCooldownByGame.get(gameId) || {}
         cdMap[prevRoll.pickedId] = Number(turn) || 1
         repeatableCooldownByGame.set(gameId, cdMap)
-      }
-    }
-    // MVU 报错容错：仅按硬规则数值字段判断 MVU 是否整轮报错漏落盘，不把 LLM 合法更新的「正文末尾新位置」误判成漏落盘
-    if (prevScratch?.hardRuledTurn === Number(turn) && prevScratch.hardSet && Object.keys(prevScratch.hardSet).length) {
-      let missed = false
-      for (const [p, v] of Object.entries(prevScratch.hardSet)) {
-        if (p === '/位置/当前地点' || p === '/位置/区域类型') continue
-        const dot = String(p).replace(/^\/+/, '').replace(/\//g, '.')
-        if (readStatPath(fresh, dot) !== v) { missed = true; break }
-      }
-      if (missed) {
-        applyPointerSet(fresh, prevScratch.hardSet)
-        const prev = (await tavern.readGameData({ gameId }).catch(() => null)) || {}
-        if (!await isCurrent()) return
-        await tavern.saveGameData({ gameId, data: { ...prev, statData: fresh, hardFallbackTurn: Number(turn) } }).catch(() => {})
       }
     }
     const recent = recentActivityByGame.get(gameId)
@@ -2237,12 +2197,13 @@ export function apply(ctx) {
     // turnData 只持久化不可变的历史战报 activity；内嵌奖励/武学卡已由宿主 inlineCard 原生落盘
     if (recent) {
       recentActivityByGame.delete(gameId)
-      await tavern.publishState({ gameId, name: 'jy-turn-activity', data: { turn, activity: recent } }).catch(() => {})
       await tavern.saveTurnData({ gameId, turn, textVersion, data: { activity: recent } }).catch(() => {})
+      if (!await isCurrent()) return
+      await tavern.publishState({ gameId, name: 'jy-turn-activity', data: { turn, activity: recent } }).catch(() => {})
     }
     // 行动抉择卡与在场场景地图全局唯一，只广播给最新轮 (turn)
-    await tavern.publishState({ gameId, name: 'jy-turn-ui', data: { turn, uiPanel: autoUi || null, mapData } }).catch(() => {})
-    await tavern.publishState({ gameId, name: 'jy-state', data: { statData: fresh } }).catch(() => {})
+    await tavern.publishState({ gameId, name: 'jy-turn-ui', data: { turn, textVersion, uiPanel: autoUi, mapData } }).catch(() => {})
+    if (await isCurrent()) await tavern.publishState({ gameId, name: 'jy-state', data: { statData: fresh } }).catch(() => {})
   })
 
   tavern.handle('dsh-card-jinyong2-mvp/get-turn-activity', async ({ gameId, turn, latest } = {}) => {
@@ -2265,7 +2226,7 @@ export function apply(ctx) {
       if (!activity && recentActivityByGame.has(gameId) && reqTurn > (Number(scratch?.baseTurn) || 0)) {
         activity = recentActivityByGame.get(gameId)
       }
-      const stat = await readWorkingStatData(gameId)
+      const stat = await readWorkingStatData(gameId, ts)
       const [matched, mapInfo] = await Promise.all([
         matchUiPanelForState(gameId, stat, reqTurn),
         loadMapFromWorldbook(gameId, stat),
@@ -2276,6 +2237,10 @@ export function apply(ctx) {
       } else if (reqTurn === 1) {
         const { turn1Default } = await loadUiPanelsFromWorldbook(gameId)
         uiPanel = turn1Default || null
+      }
+      const current = await tavern.getTurnState({ gameId }).catch(() => null)
+      if (current?.turn !== ts?.turn || current?.textVersion !== ts?.textVersion) {
+        return { activity: null, uiPanel: null, mapData: null }
       }
     }
     return { activity, uiPanel, mapData }

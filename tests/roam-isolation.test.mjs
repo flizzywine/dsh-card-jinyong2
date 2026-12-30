@@ -17,6 +17,8 @@ const { createMvuSettlementModule } = await hostImport('tavern-plugin/lib/domain
 const { createPlayerActions } = await hostImport('tavern-plugin/lib/domain/player-actions.js')
 const { createPlayHandlers } = await hostImport('tavern-plugin/lib/rpc/play.js')
 const { createLocalMvuRuntime } = await hostImport('bin/lib/mvu-json-patch.mjs')
+const { generateSchema } = await hostImport('tavern-plugin/lib/domain/mvu-schema.generated.js')
+const { resolveMvuClassification } = await hostImport('tavern-plugin/lib/domain/mvu-classification.js')
 const original = process.env.JINYONG2_PLUGIN
 const { apply, name } = await import(original ? pathToFileURL(resolve(original)).href : '../plugin/index.mjs')
 const cardDefinition = JSON.parse(await readFile(new URL('../card.json', import.meta.url), 'utf8'))
@@ -62,7 +64,10 @@ async function setup(t) {
       readStreamingTurn: async id => current(id).turn + 1,
       currentKey: async (id, turn) => games.get(id).rows.get(turn)?.key ?? null,
       getTimeline: async id => fixture.timeline(games.get(id)),
-      readVariables: async material => material.variables,
+      readVariables: async material => {
+        if (fixture.unreadableVariables?.(material)) throw new Error('Fixture: snapshot unavailable')
+        return material.variables
+      },
       writeVariables: async (material, variables) => {
         if (!fixture.allowImmediateWrite) throw new Error('Fixture: official immediate write unavailable')
         material.variables = variables
@@ -112,10 +117,12 @@ async function setup(t) {
         return runtime.settleMvuUpdate(request)
       } }
     })
+    const mvuControllers = await mounted.api.mvuControllersFor(g.sessionId)
     const input = {
       operationId: g.sessionId + '-mvu', chatId: g.chatId, branchId: g.branchId, sessionId: g.sessionId,
       turn: row.turn, basedOnRevision: row.turn, messageId: 0, swipeId: 0, storyText: row.text, currentVariables: previous.variables,
-      playerAction, mvuControllers: await mounted.api.mvuControllersFor(g.sessionId)
+      playerAction, variableSchema: previous.variables.schema, mvuControllers,
+      variableClassification: resolveMvuClassification({ pluginClassification: mvuControllers.map(controller => controller.classification).filter(Boolean) }),
     }
     const result = runModel
       ? await mvu.settleVariables(input)
@@ -159,6 +166,11 @@ async function setup(t) {
   }
   return Object.assign(fixture, {
     a, b, games, data, captures, start, settle, notify, readState, prepare,
+    call: (g, handler, input = {}) => mounted.api.callHandler(name + '/' + handler, { gameId: g.sessionId, ...input }),
+    readPanel: async g => (await mounted.api.callHandler(name + '/get-turn-activity', {
+      gameId: g.sessionId, turn: g.latest, latest: true,
+    })).uiPanel,
+    pluginFile: g => readFile(join(root, data.pathFor(g.chatId))),
     restart: () => { mounted = mount() },
     getApi: () => mounted.api,
     getTavern: () => mounted.tavern,
@@ -534,4 +546,187 @@ test('可信服药请求中止后重试，从已保存行囊扣一次并保留�
   assert.equal(result.receipt.status, 'updated')
   assert.equal(result.variables.stat_data.行囊.金创药, 1)
   assert.equal(silver(result.variables), 40)
+})
+
+const innPanelId = 'tbg_2f_choice'
+function setInnChoice(g) {
+  const stat = g.rows.get(3).variables.stat_data
+  stat.位置.当前地点 = '衡阳·客栈二楼'
+  stat.剧情.田伯光风波 = '街头初败'
+  return stat
+}
+
+async function pickInnChoice(h, g) {
+  const panel = await h.readPanel(g)
+  assert.equal(panel?.id, innPanelId)
+  const { label, summary, target } = panel.options[0]
+  return h.prepare(g, { kind: 'story_choice', panelId: panel.id, label, summary, location: target })
+}
+
+test('客栈二楼面板仅在有效的正式行动历史中消费，回退推进和分叉按各自正文恢复', async t => {
+  const h = await setup(t)
+  const { a, b } = h
+  setInnChoice(a)
+  setInnChoice(b)
+  // 旧卡存档没有消费字段，保留宿主生成的封闭 schema 走正式 add 路径。
+  const base = a.rows.get(3).variables
+  base.schema = generateSchema(base.stat_data)
+  assert.equal(base.schema.extensible, false)
+  const playerAction = await pickInnChoice(h, a)
+  await h.start(a, 'original-4')
+  const original = await h.settle(a, { playerAction })
+  assert.equal(original.receipt.status, 'updated', JSON.stringify(original.receipt))
+  assert.equal(original.variables.stat_data.剧情.田伯光风波, '街头初败', '保留触发条件以单独核对面板消费')
+  await h.notify(a)
+  await waitFor(() => pluginState(h, a, 'jy-turn-ui'))
+  assert.notEqual((await h.readPanel(a))?.id, innPanelId)
+  assert.equal((await h.readPanel(b))?.id, innPanelId)
+
+  const forkAt = async (turn, suffix) => {
+    const fork = game(suffix, 0)
+    fork.latest = turn
+    const keyMap = new Map()
+    fork.rows = new Map([...a.rows].filter(([n]) => n <= turn).map(([n, row]) => {
+      const key = suffix + '-' + n
+      keyMap.set(n + '\u0000' + row.key, key)
+      return [n, { ...structuredClone(row), key, sessionId: fork.sessionId, chatId: fork.chatId }]
+    }))
+    h.games.set(fork.sessionId, fork)
+    await h.data.copyForFork({ sourceChatId: a.chatId, targetChatId: fork.chatId, keyMap })
+    return fork
+  }
+  const oldBranch = await forkAt(4, 'retained')
+  const newBranch = await forkAt(3, 'before-choice')
+  const oldFloor = a.rows.get(4)
+  a.latest = 3
+  a.rows.delete(4)
+  a.branchId = 'rolled-back'
+  await h.getApi().timelineChanged(a.sessionId, { kind: 'rollback', turn: 3 })
+  assert.equal((await h.readPanel(a))?.id, innPanelId)
+  await h.start(a, 'different-4')
+  a.rows.get(4).text = '主角仍在客栈二楼观察。'
+  await h.settle(a, { operations: [{ op: 'replace', path: '/侠客/银两', value: 66 }] })
+  await h.notify(a, oldFloor)
+  assert.equal((await h.readPanel(a))?.id, innPanelId)
+  assert.deepEqual(original.variables.stat_data.jyPanelConsumptions, [
+    { panelId: innPanelId, turn: 4, requestId: playerAction.requestId },
+  ])
+  h.restart()
+  assert.equal((await h.readPanel(a))?.id, innPanelId)
+  assert.equal(shown(await h.readState(a)), 66)
+  assert.notEqual((await h.readPanel(oldBranch))?.id, innPanelId)
+  await h.start(oldBranch, 'retained-5')
+  await h.settle(oldBranch)
+  assert.notEqual((await h.readPanel(oldBranch))?.id, innPanelId)
+  h.unreadableVariables = row => row.key === 'retained-4'
+  assert.equal((await h.readPanel(oldBranch))?.id, innPanelId)
+  h.unreadableVariables = null
+  assert.notEqual((await h.readPanel(oldBranch))?.id, innPanelId)
+  assert.equal((await h.readPanel(newBranch))?.id, innPanelId)
+  await h.start(newBranch, 'forked-new-4')
+  await h.settle(newBranch)
+  assert.equal((await h.readPanel(newBranch))?.id, innPanelId)
+})
+
+test('旧兜底和无版本消费记录保留原件，正式值缺读时不采用旧影子，恢复后读到重生成的 77 两', async t => {
+  const h = await setup(t)
+  const { a, b } = h
+  const oldStat = structuredClone(setInnChoice(a))
+  setInnChoice(b)
+  oldStat.侠客.银两 = 9
+  const original = { statData: oldStat, hardFallbackTurn: 3, consumedPanels: { [innPanelId]: 3 }, other: { keep: true } }
+  await h.data.saveGame({ chatId: a.chatId, owner: name, data: original })
+  const bytes = await h.pluginFile(a)
+  const previous = structuredClone(a.rows.get(3))
+  a.rows.set(2, { ...previous, turn: 2, key: 'a-2' })
+  a.latest = 2
+  await h.start(a, 'regenerated-3')
+  const regenerated = a.rows.get(3)
+  regenerated.text = '二楼再次传来举杯相劝的声音。'
+  await h.getApi().timelineChanged(a.sessionId, { kind: 'regenerate', turn: 3 })
+  const corrected = await h.settle(a, { operations: [{ op: 'replace', path: '/侠客/银两', value: 77 }] })
+  assert.equal(corrected.receipt.status, 'updated', JSON.stringify(corrected.receipt))
+  assert.equal(silver(corrected.variables), 77)
+  assert.equal(shown(await h.readState(a)), 77)
+  assert.equal((await h.readPanel(a))?.id, innPanelId)
+  assert.equal(shown(await h.readState(b)), 80)
+
+  h.unreadableVariables = row => row.key === regenerated.key
+  assert.equal(shown(await h.readState(a)), 50)
+  h.unreadableVariables = null
+  assert.equal(shown(await h.readState(a)), 77)
+  h.restart()
+  assert.equal(shown(await h.readState(a)), 77)
+  assert.equal((await h.readPanel(a))?.id, innPanelId)
+  assert.deepEqual(await h.pluginFile(a), bytes)
+
+  await h.data.saveGame({ chatId: a.chatId, owner: name, data: { statData: oldStat, consumedPanels: original.consumedPanels } })
+  const withoutMarker = await h.pluginFile(a)
+  h.unreadableVariables = row => row.key === regenerated.key
+  assert.equal(shown(await h.readState(a)), 50)
+  h.unreadableVariables = null
+  assert.equal(shown(await h.readState(a)), 77)
+  assert.equal((await h.readPanel(a))?.id, innPanelId)
+  assert.deepEqual(await h.pluginFile(a), withoutMarker)
+})
+
+test('同轮重生成重放宿主的正式行动，失败提交和迟到结算无法消费新版本', async t => {
+  const h = await setup(t)
+  const { a } = h
+  setInnChoice(a)
+  const playerAction = await pickInnChoice(h, a)
+  await h.start(a, 'failed-4')
+  h.failOfficialSave = true
+  await h.settle(a, { playerAction })
+  assert.equal((await h.readPanel(a))?.id, innPanelId)
+  assert.equal(await shadow(h, a), null)
+
+  const failed = a.rows.get(4)
+  a.latest = 3
+  await h.start(a, 'regenerated-4')
+  a.rows.get(4).text = '主角谢绝田伯光劝酒。'
+  await h.getApi().timelineChanged(a.sessionId, { kind: 'regenerate', turn: 4 })
+  h.failOfficialSave = false
+  const saved = await h.settle(a, { playerAction })
+  assert.equal(saved.receipt.status, 'updated', JSON.stringify(saved.receipt))
+  await h.notify(a)
+  await waitFor(async () => (await pluginState(h, a, 'jy-turn-ui'))?.textVersion === 'regenerated-4')
+  await h.notify(a, failed)
+  assert.equal((await pluginState(h, a, 'jy-turn-ui')).textVersion, 'regenerated-4')
+  h.restart()
+  assert.notEqual((await h.readPanel(a))?.id, innPanelId)
+})
+
+test('直接剧情战斗的面板随正式战报消费，过期的战斗结果无法绑定到新正文', async t => {
+  const h = await setup(t)
+  const { a, b } = h
+  for (const g of [a, b]) {
+    const stat = g.rows.get(3).variables.stat_data
+    stat.位置.当前地点 = '衡阳城·长街'
+    stat.剧情.序幕救母 = '已完成'
+    stat.剧情.田伯光风波 = '未触发'
+  }
+  const startBattle = async g => {
+    const panel = await h.readPanel(g)
+    assert.equal(panel?.id, 'tbg_choice')
+    const choice = panel.options.find(option => option.kind === 'challenge_enemy')
+    return (await h.call(g, 'start-direct-battle', { panelId: panel.id, enemy: { name: choice.target, location: choice.location } })).activity
+  }
+  const completeBattle = (g, activity) => h.call(g, 'resolve-activity', {
+    activityId: activity.activityId, resolution: { outcome: 'defeat', playerHp: 1 },
+  })
+  const valid = await startBattle(a)
+  const stale = await startBattle(b)
+  b.rows.get(3).key = 'regenerated-b-3'
+  await h.getApi().timelineChanged(b.sessionId, { kind: 'regenerate', turn: 3 })
+  await assert.rejects(completeBattle(b, stale), /交锋所属正文已变化/)
+  assert.equal((await h.readPanel(b))?.id, 'tbg_choice')
+  const { summary } = await completeBattle(a, valid)
+  const playerAction = await h.prepare(a, { ...summary, kind: 'battle_report' })
+  await h.start(a)
+  const result = await h.settle(a, { playerAction })
+  assert.equal(result.receipt.status, 'updated', JSON.stringify(result.receipt))
+  assert.deepEqual(result.variables.stat_data.jyPanelConsumptions, [
+    { panelId: 'tbg_choice', turn: 4, requestId: playerAction.requestId },
+  ])
 })

@@ -299,6 +299,7 @@ window.__ModuleLoader__.load({
             outcomeLabel: res.summary.outcomeLabel,
             textReport: res.summary.textReport,
             mvuSet: res.summary.mvuSet || null,
+            panelIds: res.summary.panelIds,
             turn: res.turn,
             textVersion: res.textVersion,
           }
@@ -1617,6 +1618,7 @@ window.__ModuleLoader__.load({
     const [pickedIdx, setPickedIdx] = React.useState(-1)
     const [turnSnap, setTurnSnap] = React.useState({ turn: myTurn, textVersion: null })
     const latestTurnRef = React.useRef(myTurn)
+    const latestVersionRef = React.useRef(null)
     const [openLog, setOpenLog] = React.useState(false)
     const anchorRef = React.useRef(null)
     const [topSlot, setTopSlot] = React.useState(null)
@@ -1652,6 +1654,7 @@ window.__ModuleLoader__.load({
       const off3 = ui.watchState(gameId, 'jy-turn-ui', d => {
         if (!d) return
         const t = Number(d.turn) || 0
+        if (t === latestTurnRef.current && latestVersionRef.current && d.textVersion !== latestVersionRef.current) return
         if (t > latestTurnRef.current) latestTurnRef.current = t
         // 第一性原理：行动抉择卡与场景地图全局唯一，只属于最新轮；非本轮直接清零
         if (t === myTurn) {
@@ -1666,6 +1669,7 @@ window.__ModuleLoader__.load({
         if (!ts || cancelled) return
         const latest = Number(ts.turn) || 1
         latestTurnRef.current = latest
+        latestVersionRef.current = ts.textVersion || null
         setTurnSnap({ turn: latest, textVersion: ts.textVersion || null })
         // 一旦最新轮已经前进到本轮之后，立即卸载本轮旧抉择卡与旧场景图，不再发任何 RPC，彻底杜绝跳变
         if (latest > myTurn) {
@@ -1675,7 +1679,7 @@ window.__ModuleLoader__.load({
         }
         if (latest === myTurn && (settled || greeting || myTurn === 1) && !streaming) {
           ui.callHost('dsh-card-jinyong2-mvp/get-turn-activity', { gameId, turn: myTurn, latest: true }).then(r => {
-            if (cancelled || latestTurnRef.current > myTurn) return
+            if (cancelled || latestTurnRef.current !== myTurn || latestVersionRef.current !== (ts.textVersion || null)) return
             if (r?.activity && !greeting) setSettledAct(r.activity)
             setUiPanel(r?.uiPanel || null)
             setSceneMap(r?.mapData || null)
