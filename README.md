@@ -8,7 +8,7 @@
 2. **真实战斗交互** —— 原版半即时 ATB 逐帧动画战斗，真打真算，战果写回剧情
 3. **智能 UI** —— 2.5D 衡阳城与江湖大地图 0 延迟走图、动态剧情抉择卡、正文原生内嵌奖励卡、右侧江湖录菜单
 
-📦 **直接下载导入游玩**：[Releases · `金庸群侠传2.dshcard`](../../releases/latest) ｜ 📖 **设计理念白皮书**：[《程序型世界书与程序型人物卡白皮书》](docs/programmatic-worldbook-whitepaper.md)
+📦 **直接下载导入游玩**：[Releases · `金庸群侠传2.dshcard`](../../releases/latest) ｜ 📖 **设计理念（一）**：[《程序型世界书设计理念》](docs/programmatic-worldbook-whitepaper.md)
 
 ---
 
