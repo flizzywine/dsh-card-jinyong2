@@ -293,13 +293,15 @@ window.__ModuleLoader__.load({
         // 立刻关闭战斗弹窗回到正文界面，同时后台自动发送不可逆战果进入下一轮（不阻塞等 LLM 写完！）
         close()
         if (res?.direct && res?.summary) {
-          const reqId = `jy_br_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
+          const reqId = res.activityId || `jy_br_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
           const actionPayload = {
             kind: 'battle_report',
-            outcomeLabel: res.summary.outcomeLabel,
-            textReport: res.summary.textReport,
-            mvuSet: res.summary.mvuSet || null,
-            panelIds: res.summary.panelIds,
+            ...(res.activityId ? { activityId: res.activityId } : {
+              outcomeLabel: res.summary.outcomeLabel,
+              textReport: res.summary.textReport,
+              mvuSet: res.summary.mvuSet || null,
+              panelIds: res.summary.panelIds,
+            }),
             turn: res.turn,
             textVersion: res.textVersion,
           }

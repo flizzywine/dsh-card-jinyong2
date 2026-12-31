@@ -16,6 +16,12 @@ const { createProfileDataStore } = await hostImport('tavern-plugin/lib/profile-d
 const { createMvuSettlementModule } = await hostImport('tavern-plugin/lib/domain/mvu-background-settlement.js')
 const { createPlayerActions } = await hostImport('tavern-plugin/lib/domain/player-actions.js')
 const { createPlayHandlers } = await hostImport('tavern-plugin/lib/rpc/play.js')
+const { createTurnOrchestrator } = await hostImport('tavern-plugin/lib/domain/turn-orchestration.js')
+const { createStoryTimeline } = await hostImport('tavern-plugin/lib/domain/story-timeline.js')
+const { createForegroundFrameBuilder } = await hostImport('tavern-plugin/lib/domain/agent-input-frame.js')
+const { projectReplyLayers } = await hostImport('tavern-plugin/lib/domain/reply-presentation.js')
+const { sessionEvents } = await hostImport('tavern-plugin/lib/domain/session-events.js')
+const { assistantResultForTurn } = await hostImport('tavern-plugin/lib/domain/session-turn-result.js')
 const { createLocalMvuRuntime } = await hostImport('bin/lib/mvu-json-patch.mjs')
 const { generateSchema } = await hostImport('tavern-plugin/lib/domain/mvu-schema.generated.js')
 const { resolveMvuClassification } = await hostImport('tavern-plugin/lib/domain/mvu-classification.js')
@@ -36,7 +42,7 @@ function game(suffix, silver) {
   ]) }
 }
 
-async function setup(t) {
+async function setup(t, { legacy = false } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'jinyong2-roam-'))
   t.after(() => rm(root, { recursive: true, force: true }))
   const store = createProfileDataStore({ dataRoot: root })
@@ -58,6 +64,10 @@ async function setup(t) {
       cardScope: async () => new Map([[name, { cards: [card.path] }]]),
       cardPathOf: async id => games.has(id) ? card.path : null,
       resolveGame: async id => games.get(id),
+      ...(!legacy ? { async readForegroundToolScope(id) {
+        const g = games.get(id)
+        return { chatId: g.chatId, branchId: g.branchId, replacingTurn: g.replacingTurn }
+      } } : {}),
       readTurnState: async id => ({ ...current(id), settled: !!current(id).variables }),
       readTurn: async (id, turn) => games.get(id).rows.get(turn) ?? null,
       readLatestSettledTurn: async id => games.get(id).notify ?? (current(id).variables ? current(id) : null),
@@ -102,10 +112,10 @@ async function setup(t) {
     await play.sendPlayerInput({ sessionId: g.sessionId, text: '继续前行。' })
     return sections
   }
-  async function settle(g, { playerAction, operations = [], runModel = false } = {}) {
+  async function settle(g, { playerAction, operations = [], runModel = false, browserRuntime } = {}) {
     const row = current(g.sessionId)
     const previous = g.rows.get(g.latest - 1)
-    const runtime = createLocalMvuRuntime()
+    const runtime = browserRuntime || createLocalMvuRuntime()
     const mvu = createMvuSettlementModule({
       model: { async run({ onToolCall }) {
         assert.equal(runModel, true, 'resuming a submission must not call a model')
@@ -120,8 +130,9 @@ async function setup(t) {
     const mvuControllers = await mounted.api.mvuControllersFor(g.sessionId)
     const input = {
       operationId: g.sessionId + '-mvu', chatId: g.chatId, branchId: g.branchId, sessionId: g.sessionId,
-      turn: row.turn, basedOnRevision: row.turn, messageId: 0, swipeId: 0, storyText: row.text, currentVariables: previous.variables,
-      playerAction, variableSchema: previous.variables.schema, mvuControllers,
+      turn: row.turn, basedOnRevision: row.turn, messageId: browserRuntime ? 2 : 0, swipeId: 0, storyText: row.text, currentVariables: previous.variables,
+      playerAction: playerAction ?? row.playerAction, toolSettlementResults: row.toolSettlementResults,
+      variableSchema: previous.variables.schema, mvuControllers,
       variableClassification: resolveMvuClassification({ pluginClassification: mvuControllers.map(controller => controller.classification).filter(Boolean) }),
     }
     const result = runModel
@@ -140,14 +151,18 @@ async function setup(t) {
     delete g.notify
   }
   const readState = g => mounted.api.callHandler(name + '/get-state', { gameId: g.sessionId })
-  const prepare = async (g, payload, { abort = false } = {}) => {
+  const prepare = async (g, payload, { abort = false, body } = {}) => {
     const row = current(g.sessionId)
     const chat = { id: g.chatId, cardPath: card.path, timeline: { branchId: g.branchId, revision: row.turn }, messages: [] }
-    let playerAction
+    let playerAction, committed
     const actions = createPlayerActions({
       read: async () => chat,
       prepare: mounted.api.preparePlayerAction,
       prompt(sessionId, requestId, userText) {
+        if (!abort && body !== undefined) {
+          committed = commitForeground(g, { requestId, userText, text: body, playerActions: actions })
+          return committed
+        }
         const input = { sessionId, requestId, userText, turn: row.turn + 1 }
         actions.actionFor(input, chat, row.variables)
         if (abort) {
@@ -159,13 +174,51 @@ async function setup(t) {
       }
     })
     await createPlayHandlers({ playerActions: actions }).submitPlayerAction({
-      sessionId: g.sessionId, plugin: name, name: 'jianghu_action', requestId: g.sessionId + '-action',
+      sessionId: g.sessionId, plugin: name, name: 'jianghu_action', requestId: payload.activityId || g.sessionId + '-action',
       payload: { turn: row.turn, textVersion: row.key, ...payload }
     })
-    return playerAction
+    return committed ? (await committed).playerAction : playerAction
+  }
+  async function commitForeground(g, { requestId, userText = '继续。', text, pluginResults, playerActions }) {
+    const row = current(g.sessionId)
+    let chat = {
+      id: g.chatId, sessionId: g.sessionId, cardPath: card.path, cardName: card.name, mode: 'story',
+      timeline: { schemaVersion: 1, branchId: g.branchId, revision: row.turn },
+      mvu: { enabled: true, owner: 'official' }, macroState: { local: {}, global: {} },
+      messages: [{ role: 'assistant', turn: row.turn, text: row.text, swipeId: 0, variables: [row.variables] }],
+    }
+    const file = g.chatId + '-formal-foreground.json'
+    const orchestrator = createTurnOrchestrator({
+      timeline: createStoryTimeline(), frameBuilder: createForegroundFrameBuilder(), projectReply: projectReplyLayers, playerActions,
+      planner: { plan: async () => ({ text: '' }) },
+      store: {
+        chatForSession: async () => structuredClone(chat), readCard: async () => card,
+        async writeChat(saved) { await store.writeJson(file, saved); chat = saved },
+        async updateChat(_id, update) {
+          const saved = await update(structuredClone(chat))
+          if (saved) await this.writeChat(saved)
+          return structuredClone(chat)
+        },
+      },
+    })
+    const input = { sessionId: g.sessionId, userText, requestId, turn: row.turn + 1 }
+    await orchestrator.prepare(input)
+    await orchestrator.finalize({ ...input, assistantText: text, pluginResults })
+    const saved = (await store.readJson(file)).messages.at(-1)
+    assert.equal(saved.mvu.pending, true)
+    g.rows.set(++g.latest, { ...row, ...saved, key: saved.messageUid, variables: null })
+    return saved
   }
   return Object.assign(fixture, {
     a, b, games, data, captures, start, settle, notify, readState, prepare,
+    commitForeground,
+    battleTool: () => tools.get('jy_battle'),
+    async reloadForeground(g) {
+      const stored = (await store.readJson(g.chatId + '-formal-foreground.json')).messages.at(-1)
+      current(g.sessionId).toolSettlementResults = stored.toolSettlementResults
+      current(g.sessionId).playerAction = stored.playerAction
+      mounted = mount()
+    },
     call: (g, handler, input = {}) => mounted.api.callHandler(name + '/' + handler, { gameId: g.sessionId, ...input }),
     readPanel: async g => (await mounted.api.callHandler(name + '/get-turn-activity', {
       gameId: g.sessionId, turn: g.latest, latest: true,
@@ -505,6 +558,20 @@ test('插件重启仅从正式变量恢复漫游，未写入的差分不会回�
 const hpPath = '/侠客/气血'
 const loseHealth = value => ({ op: 'delta', path: hpPath, value: -value })
 
+async function replayWithOfficialMvu(g, savedReply, run) {
+  if (process.env.JINYONG2_OFFICIAL_MVU !== '1') return run()
+  const base = g.rows.get(3).variables
+  const { withOfficialMvuBrowser } = await hostImport('tests/fixtures/official-mvu-browser.mjs')
+  return withOfficialMvuBrowser({
+    chat: { id: g.chatId, sessionId: g.sessionId, mode: 'story', mvu: { enabled: true, owner: 'official' },
+      timeline: { branchId: g.branchId, revision: 4 }, messages: [
+        { role: 'assistant', greeting: true, turn: 3, text: '等待交手。', swipeId: 0, variables: [base] },
+        { role: 'user', text: '继续。' }, savedReply,
+      ] },
+    card, worldbook: { name: '金庸群侠传2', entries: [{ uid: 1, name: '[initvar]初始值', enabled: true, content: JSON.stringify(base.stat_data) }] },
+  }, run)
+}
+
 function setMedicineBaseline(g, hp) {
   const stat = g.rows.get(3).variables.stat_data
   Object.assign(stat.侠客, { 气血: hp, 气血上限: 120, 伤势: hp < 84 ? '负伤' : '完好' })
@@ -596,16 +663,127 @@ test('正式战报的伤害只扣一次，裸扣血 delta 无法区分战报复�
       const { a } = h
       setMedicineBaseline(a, 60)
       const { activity } = await h.call(a, 'start-direct-battle', { enemy: { name: '江湖对手' } })
-      const { summary } = await h.call(a, 'resolve-activity', {
+      const { activityId } = await h.call(a, 'resolve-activity', {
         activityId: activity.activityId, resolution: { outcome: 'flee', playerHp: 35, rawLogs: ['最后一击造成 20 点伤害。'] },
       })
-      const playerAction = await h.prepare(a, { ...summary, kind: 'battle_report' })
+      const playerAction = await h.prepare(a, { activityId, kind: 'battle_report' })
       assert.equal(playerAction.data.set[hpPath], 35)
       await h.start(a, 'report-4', story)
       const result = await h.settle(a, { playerAction, operations: [loseHealth(20)] })
       await assertHealthSettlement(h, a, result, 35, 2)
     })
   }
+})
+
+test('普通前台 jy_battle 用原生调用归属写入正式战报，重开及官方 MVU 重投保持 35', {
+  skip: !process.env.DSH_BOOT_MODULE, timeout: 45_000,
+}, async t => {
+  const h = await setup(t)
+  const { a } = h
+  setMedicineBaseline(a, 60)
+  const base = a.rows.get(3).variables
+  base.schema = generateSchema(base.stat_data)
+  Object.assign(base, { display_data: {}, delta_data: {}, initialized_lorebooks: {} })
+  const { createBackgroundNativeRuntime } = await hostImport('tests/fixtures/background-native-runtime.mjs')
+  let ctx
+  const native = await createBackgroundNativeRuntime(process.env.DSH_BOOT_MODULE, {
+    setupHost(host) {
+      ctx = host
+      host.on('tools/result', (exec, result) => h.getApi().foregroundPluginResults.observe(exec, result), { global: true })
+      host.tools.register(h.battleTool())
+    },
+    modelResponse(input) {
+      if (input.messages.some(message => message.role === 'tool')) return [{ type: 'text', text: '他想起交锋中最后一击，抽身退开。' }]
+      return [{ type: 'tool-call', id: 'genuine-battle-call', name: 'jy_battle',
+        arguments: '{"enemy_name":"江湖对手","opening_narration":"此路不通。"}' }]
+    },
+  })
+  t.after(() => native.dispose())
+  const handle = await ctx.agents.create({ sessionId: a.sessionId, agentOptions: { provider: 'scene-fixture', model: 'fixture-text' } })
+  t.after(() => handle.dispose())
+  const agent = handle.agent
+  const requestId = 'battle-player-input'
+  agent.followup({ id: 'battle-user', role: 'user', content: [{ type: 'text', text: '继续。' }], source: { kind: 'user', rpcId: requestId } })
+  let activity
+  await waitFor(async () => (activity = (await h.readState(a)).pendingActivity))
+  assert.equal(activity.player.hp, 60)
+  const { summary } = await h.call(a, 'resolve-activity', {
+    activityId: activity.activityId,
+    resolution: { outcome: 'flee', playerHp: 35, rawLogs: ['最后一击造成 20 点伤害。'] },
+  })
+  assert.equal(summary.hpAfter, '35/120')
+  await agent.whenIdle()
+  const turn = sessionEvents(agent.session).findLast(event => event.type === 'turn/start').data.turn
+  const body = assistantResultForTurn(agent.session, turn)
+  const pluginResults = h.getApi().foregroundPluginResults.collect(agent.session, turn, { replySeq: body.event.seq, requestId })
+  assert.equal(pluginResults.length, 1)
+  assert.equal(pluginResults[0].callId, 'genuine-battle-call')
+  assert.equal(pluginResults[0].data.set[hpPath], 35)
+  const savedReply = await h.commitForeground(a, { requestId, text: body.text, pluginResults })
+  assert.equal(savedReply.toolSettlementResults[0].id, pluginResults[0].id)
+
+  const settle = async runtime => {
+    const propose = { operations: [loseHealth(20)], browserRuntime: runtime }
+    await h.reloadForeground(a)
+    h.failOfficialSave = true
+    const first = await h.settle(a, { ...propose, runModel: true })
+    assert.equal(first.variables.stat_data.侠客.气血, 35, JSON.stringify(first.receipt))
+    assert.equal(a.rows.get(4).variables, null)
+    await h.reloadForeground(a)
+    h.failOfficialSave = false
+    const retry = await h.settle(a, propose)
+    await assertHealthSettlement(h, a, retry, 35, 2)
+    const following = await h.getApi().turnContext({ gameId: a.sessionId, turn: 5, input: '继续' })
+    assert.match(following.map(item => item.text).join('\n'), /气血 35\/120/)
+  }
+  await replayWithOfficialMvu(a, savedReply, settle)
+})
+
+test('旧宿主仍能执行普通 jy_battle 并得到字符串战报', async t => {
+  const h = await setup(t, { legacy: true })
+  const { a } = h
+  setMedicineBaseline(a, 60)
+  const tool = h.battleTool()
+  assert.equal(tool.output.schema.type, 'string')
+  const completion = tool.execute({ enemy_name: '江湖对手' }, { agent: { session: { id: a.sessionId } } })
+  void completion.catch(() => {})
+  let activity
+  await waitFor(async () => (activity = (await h.readState(a)).pendingActivity))
+  await h.call(a, 'resolve-activity', { activityId: activity.activityId, resolution: { outcome: 'flee', playerHp: 35 } })
+  assert.match(await completion, /气血 35\/120/)
+})
+
+test('直入战报按交锋身份读回，重新生成的前台战斗从上一轮气血开始', async t => {
+  const h = await setup(t)
+  const { a } = h
+  setMedicineBaseline(a, 60)
+  const base = a.rows.get(3).variables
+  base.schema = generateSchema(base.stat_data)
+  Object.assign(base, { display_data: {}, delta_data: {}, initialized_lorebooks: {} })
+  const { activity } = await h.call(a, 'start-direct-battle', { enemy: { name: '江湖对手' } })
+  const { activityId } = await h.call(a, 'resolve-activity', {
+    activityId: activity.activityId, resolution: { outcome: 'flee', playerHp: 35 },
+  })
+  h.restart()
+  await assert.rejects(h.prepare(a, { kind: 'battle_report', activityId: 'forged' }), /没有属于当前正文的交锋战报/)
+  const playerAction = await h.prepare(a, { kind: 'battle_report', activityId, mvuSet: { [hpPath]: 99 } },
+    { body: '他脱身后想起交锋中的伤。' })
+  assert.equal(playerAction.data.set[hpPath], 35)
+  const savedReply = { ...a.rows.get(4), variables: [base] }
+  await replayWithOfficialMvu(a, savedReply, async browserRuntime => {
+    await h.reloadForeground(a)
+    await assertHealthSettlement(h, a, await h.settle(a, { browserRuntime, operations: [loseHealth(20)] }), 35, 2)
+  })
+  const tool = h.battleTool()
+  const completion = tool.execute({ enemy_name: '江湖对手' }, {
+    agent: { session: { id: a.sessionId } }, foreground: { requestId: 'regen-fixture', replacingTurn: 4 },
+  })
+  void completion.catch(() => {})
+  let rerun
+  await waitFor(async () => (rerun = (await h.readState(a)).pendingActivity))
+  assert.equal(rerun.player.hp, 60)
+  await h.call(a, 'resolve-activity', { activityId: rerun.activityId, resolution: { outcome: 'flee', playerHp: 35 } })
+  assert.equal((await completion).battle.set[hpPath], 35)
 })
 
 test('满血服金创药不覆盖模型同轮气血变化，仍扣药并写入声望', async t => {
@@ -829,10 +1007,10 @@ test('直接剧情战斗的面板随正式战报消费，过期的战斗结果�
   const stale = await startBattle(b)
   b.rows.get(3).key = 'regenerated-b-3'
   await h.getApi().timelineChanged(b.sessionId, { kind: 'regenerate', turn: 3 })
-  await assert.rejects(completeBattle(b, stale), /交锋所属正文已变化/)
+  await assert.rejects(completeBattle(b, stale), /该次交互已过期|交锋所属正文已变化/)
   assert.equal((await h.readPanel(b))?.id, 'tbg_choice')
-  const { summary } = await completeBattle(a, valid)
-  const playerAction = await h.prepare(a, { ...summary, kind: 'battle_report' })
+  const { activityId } = await completeBattle(a, valid)
+  const playerAction = await h.prepare(a, { activityId, kind: 'battle_report' })
   await h.start(a)
   const result = await h.settle(a, { playerAction })
   assert.equal(result.receipt.status, 'updated', JSON.stringify(result.receipt))

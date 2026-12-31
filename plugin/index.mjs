@@ -36,6 +36,7 @@ const FALLBACK_LOCATION_META = {
 }
 
 const HEALTH_PATH = '/侠客/气血'
+const DIRECT_BATTLE_REPORT = 'direct-battle-report'
 
 function statPointer(path) {
   return path?.replace(/^\/stat_data(?=\/|$)/, '')
@@ -187,6 +188,8 @@ function buildFighterFromStat(statData, martialMap = {}) {
 export function apply(ctx) {
   const tavern = ctx.tavern
   if (!tavern || tavern.apiVersion < 2) return
+  const structuredBattle = tavern.capabilities?.toolSettlementResults === 1
+  const durableDirectBattle = ['publishOutput', 'readOutput', 'getTimeline'].every(key => typeof tavern[key] === 'function')
 
   // 显式单局轮次状态机（杜绝轮间瞬态闪现、跨轮数据串位与异步竞态）：
   // phase: 'idle'（稳定态，可为最新轮展示抉择卡） | 'in_turn'（轮前行动/战斗结算/正文流式进行中，禁止为旧轮计算任何新抉择卡）
@@ -215,10 +218,29 @@ export function apply(ctx) {
     modelToolBatches.delete(gameId)
   }
 
+  function discardBattle(gameId) {
+    const pending = pendingActivities.get(gameId)
+    if (pending) {
+      pendingActivities.delete(gameId)
+      pending.reject(new Error('交锋所属剧情已变化'))
+      void tavern.publishState({ gameId, name: 'jy-activity', data: null }).catch(() => {})
+    }
+    recentActivityByGame.delete(gameId)
+  }
+
   tavern.onTimelineChanged?.(({ gameId, kind }) => {
-    if (kind !== 'fork') clearWorkingTurn(gameId)
+    if (kind !== 'fork') {
+      clearWorkingTurn(gameId)
+      if (kind !== 'regenerate' || pendingActivities.has(gameId)) discardBattle(gameId)
+    }
   })
   tavern.onGameRemoved?.(({ gameId }) => clearWorkingTurn(gameId))
+  try {
+    tavern.on?.('turn-discarded', ({ gameId }) => {
+      if (turnScratch.get(gameId)?.foregroundRequest) turnScratch.delete(gameId)
+      discardBattle(gameId)
+    })
+  } catch {}
 
   function panelConsumptions(statData) {
     return Array.isArray(statData?.jyPanelConsumptions) ? statData.jyPanelConsumptions : []
@@ -302,7 +324,7 @@ export function apply(ctx) {
     }
   }
 
-  async function publishBattleScratch(gameId, statData, ts, { phase, hardSet }) {
+  async function publishBattleScratch(gameId, statData, ts, { phase, hardSet, foregroundRequest }) {
     const turn = Number(ts?.turn) || 0
     const prevScratch = turnScratch.get(gameId)
     const nextPhase = phase || prevScratch?.phase || 'idle'
@@ -312,6 +334,7 @@ export function apply(ctx) {
       statData,
       phase: nextPhase,
       preparedAction: prevScratch?.preparedAction,
+      foregroundRequest,
       hardSet: hardSet ? { ...(prevScratch?.hardSet || {}), ...hardSet } : prevScratch?.hardSet,
     })
     await tavern.publishState({ gameId, name: 'jy-state', data: { statData } }).catch(() => {})
@@ -360,6 +383,13 @@ export function apply(ctx) {
           const root = mvuCtx.state || {}
           if (medicineHealth && Number.isFinite(setMap?.[HEALTH_PATH])) {
             setMap[HEALTH_PATH] = healthAfterMedicine(setMap[HEALTH_PATH], mvuCtx)
+          }
+          // These are successful tool outputs that were adopted with this reply.
+          // A background delta or an identifier in prose cannot attest another injury.
+          for (const result of mvuCtx.toolSettlementResults || []) {
+            if (result.tool === 'jy_battle' && result.data?.kind === 'battle' && Number.isFinite(result.data.set?.[HEALTH_PATH])) {
+              setMap = { ...setMap, ...result.data.set }
+            }
           }
           const operations = []
           // 只有写入正式正文的行动会进入 tick；消费跟该版正文的 MVU 一起提交。
@@ -588,6 +618,7 @@ export function apply(ctx) {
           const textReport = String(p.textReport || outcomeLabel).trim()
           if (p.mvuSet && typeof p.mvuSet === 'object') {
             Object.assign(set, p.mvuSet)
+            applyPointerSet(stat, set)
           }
           return {
             text: `刚刚结束了一场江湖交锋：${outcomeLabel}。`,
@@ -626,7 +657,7 @@ export function apply(ctx) {
 
       tavern.registerPlayerAction({
         name: 'jianghu_action',
-        async prepare({ gameId, payload, state }) {
+        async prepare({ gameId, requestId, payload, state }) {
           if (!await isOwnGame(gameId)) throw new Error('非本人物卡对局')
           const tsPrep = state ?? await tavern.getTurnState({ gameId }).catch(() => null)
           const baseTurn = Number(tsPrep?.turn) || 0
@@ -637,9 +668,24 @@ export function apply(ctx) {
           const stat = JSON.parse(JSON.stringify(await readWorkingStatData(gameId, tsPrep, { ignorePrepared: true })))
           if (uncommittedAction) applyPointerSet(stat, pendingRoam?.mvuSet)
           const { nodes: mapNodes } = await loadMapFromWorldbook(gameId, stat)
-          const p = payload || {}
+          let p = payload || {}
+          if (durableDirectBattle && p.kind === 'battle_report') {
+            const [report, timeline] = await Promise.all([
+              tavern.readOutput({ gameId, turn: baseTurn, plugin: name, name: DIRECT_BATTLE_REPORT }),
+              tavern.getTimeline({ gameId }),
+            ])
+            if (report?.turn !== baseTurn || report.textVersion !== tsPrep?.textVersion ||
+                !timeline.branchId || report.value?.branchId !== timeline.branchId ||
+                !p.activityId || report.value.activityId !== p.activityId || requestId !== p.activityId) {
+              throw new Error('没有属于当前正文的交锋战报，请刷新后重试')
+            }
+            p = { ...report.value.summary, kind: 'battle_report' }
+          }
           const batch = p.kind === 'batch' && Array.isArray(p.actions) && p.actions.length
           const actions = batch ? p.actions.slice(0, 6) : [p]
+          if (durableDirectBattle && batch && actions.some(action => action?.kind === 'battle_report')) {
+            throw new Error('交锋战报需要单独提交')
+          }
           const requestedPanels = new Set(actions.flatMap(action => Array.isArray(action?.panelIds) && action.kind === 'battle_report'
             ? action.panelIds
             : [action?.panelId]).filter(id => typeof id === 'string' && id))
@@ -1264,14 +1310,13 @@ export function apply(ctx) {
     },
   })
 
-  async function launchInteractiveActivity(gameId, activityPayload, signal) {
+  async function launchInteractiveActivity(gameId, activityPayload, signal, battleInput) {
     const existing = pendingActivities.get(gameId)
     if (existing) {
       existing.reject(new Error('已被新的交互请求替代'))
       pendingActivities.delete(gameId)
     }
     const { activityId } = activityPayload
-    await tavern.publishState({ gameId, name: 'jy-activity', data: activityPayload }).catch(() => {})
     return await new Promise((resolve, reject) => {
       const onAbort = () => {
         if (pendingActivities.get(gameId)?.activityId === activityId) {
@@ -1288,9 +1333,12 @@ export function apply(ctx) {
         activityId,
         kind: activityPayload.kind,
         payload: activityPayload,
+        signal,
+        battleInput,
         resolve: val => { signal?.removeEventListener?.('abort', onAbort); resolve(val) },
         reject: err => { signal?.removeEventListener?.('abort', onAbort); reject(err) },
       })
+      void tavern.publishState({ gameId, name: 'jy-activity', data: activityPayload }).catch(() => {})
     })
   }
 
@@ -1317,10 +1365,23 @@ export function apply(ctx) {
       instruction: async ({ gameId } = {}) =>
         (await isOwnGame(gameId)) ? '【武侠战斗 jy_battle】凡涉及动手过招、生死搏杀或切磋比武，必须调用 jy_battle，严禁口胡胜负。' : '',
       when: async ({ agent, signal } = {}) => !signal?.aborted && await isOwnGame(agent?.session?.id),
+      ...(structuredBattle ? {
+        output: {
+          schema: { type: 'object', required: ['text', 'battle'], properties: { text: { type: 'string' }, battle: { type: 'object' } } },
+          render: (_args, result) => [{ type: 'text', text: result.text }],
+        },
+        settlementResult: result => result.battle,
+      } : {}),
       async execute(args = {}, execCtx = {}) {
         const gameId = String(execCtx?.agent?.session?.id || '').trim()
         if (!gameId) throw new Error('无法定位当前对局')
-        const stat = await readWorkingStatData(gameId)
+        const foreground = execCtx.foreground
+        const scratch = turnScratch.get(gameId)
+        const earlier = foreground?.requestId && scratch?.foregroundRequest === foreground.requestId ? scratch.statData : null
+        const prior = !earlier && foreground?.replacingTurn > 1
+          ? await tavern.getTurn({ gameId, turn: foreground.replacingTurn - 1 })
+          : null
+        const stat = structuredClone(earlier || prior?.variables?.stat_data || await readWorkingStatData(gameId))
         const martialMap = await loadMartialCatalogFromWorldbook(gameId)
         const fighter = buildFighterFromStat(stat, martialMap)
         const hp = Math.max(50, Math.min(400, Number(args.enemy_hp) || (90 + fighter.realmLevel * 22)))
@@ -1330,7 +1391,7 @@ export function apply(ctx) {
           title: String(args.enemy_title || REALM_NAMES[Math.min(5, fighter.realmLevel + 1)] || '二流好手').slice(0, 16),
           hp, maxHp: hp, atk, def: Math.max(4, fighter.realmLevel * 2),
         }
-        return await launchInteractiveActivity(gameId, {
+        const result = await launchInteractiveActivity(gameId, {
           status: 'pending',
           activityId: `jy_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
           kind: 'battle',
@@ -1338,7 +1399,8 @@ export function apply(ctx) {
           player: fighter,
           openingNarration: String(args.opening_narration || `${enemy.name}冷笑一声，招式已凌空递来！`).slice(0, 120),
           createdAt: Date.now(),
-        }, execCtx?.signal)
+        }, execCtx.signal, { stat, foreground })
+        return structuredBattle ? result : result.text
       },
     })
 
@@ -1871,6 +1933,7 @@ export function apply(ctx) {
     if (!await isOwnGame(gameId)) throw new Error('非本人物卡对局')
     const state = await tavern.getTurnState({ gameId })
     if (!state.settled || !state.textVersion || state.busy) throw new Error('请等待本轮结算后再开始交锋')
+    const branchId = durableDirectBattle ? (await tavern.getTimeline({ gameId })).branchId : null
     const stat = await readWorkingStatData(gameId, state)
     const martialMap = await loadMartialCatalogFromWorldbook(gameId)
     const fighter = buildFighterFromStat(stat, martialMap)
@@ -1904,6 +1967,7 @@ export function apply(ctx) {
       activityId,
       kind: 'battle',
       direct: true,
+      branchId,
       baseTurn: state.turn,
       baseVersion: state.textVersion,
       payload,
@@ -1955,7 +2019,7 @@ export function apply(ctx) {
 
     const state = await tavern.getTurnState({ gameId }).catch(() => null)
     if (pending.direct && (!atBase(pending, state) || state.busy)) throw new Error('交锋所属正文已变化，请刷新后重试')
-    const stat = structuredClone(await readWorkingStatData(gameId, state))
+    const stat = structuredClone(pending.battleInput?.stat ?? await readWorkingStatData(gameId, state))
     const h = stat.侠客
     const bag = stat.行囊 || (stat.行囊 = {})
     const res = resolution || {}
@@ -2150,19 +2214,34 @@ export function apply(ctx) {
     const summary = { kind: 'battle', outcome, outcomeLabel, rounds: res.rounds || 1, hpAfter: `${h.气血}/${h.气血上限}`, consumedItems: consumedText, logs, textReport, mvuSet, panelIds }
 
     const tsNow = await tavern.getTurnState({ gameId }).catch(() => null)
+    if (pending.signal?.aborted) throw new Error('玩家已中止本次交互')
     if (pending.direct && (!atBase(pending, tsNow) || tsNow.busy)) throw new Error('交锋所属正文已变化，请刷新后重试')
+    if (pending.direct && durableDirectBattle) {
+      const { branchId } = await tavern.getTimeline({ gameId })
+      if (!branchId || branchId !== pending.branchId) throw new Error('交锋所属剧情线已变化，请刷新后重试')
+      try {
+        await tavern.publishOutput({ gameId, turn: tsNow.turn, textVersion: tsNow.textVersion, name: DIRECT_BATTLE_REPORT,
+          value: { activityId, branchId, summary } })
+      } catch (error) {
+        const current = await tavern.getTurnState({ gameId }).catch(() => null)
+        if (!pendingActivities.has(gameId) && atBase(pending, current)) pendingActivities.set(gameId, pending)
+        throw error
+      }
+    }
     recentActivityByGame.set(gameId, summary)
     const curTurnNow = Number(tsNow?.turn) || 1
     // 直入战斗结束立刻进入 in_turn 态，防止在 submitAction 发出前的 200ms 窗口内把战后新状态闪成旧轮的抉择卡！
     await publishBattleScratch(gameId, stat, tsNow, {
       phase: pending.direct ? 'in_turn' : undefined,
-      hardSet: mvuSet,
+      hardSet: pending.direct ? mvuSet : undefined,
+      foregroundRequest: pending.battleInput?.foreground?.requestId,
     })
     await tavern.publishState({ gameId, name: 'jy-activity', data: null }).catch(() => {})
-    pending.resolve(summary.textReport)
+    pending.resolve({ text: summary.textReport, battle: { kind: 'battle', set: mvuSet } })
     return {
       ok: true,
       summary,
+      ...(pending.direct && durableDirectBattle ? { activityId } : {}),
       direct: Boolean(pending.direct),
       turn: curTurnNow,
       textVersion: tsNow?.textVersion || null,
