@@ -1232,30 +1232,40 @@ window.__ModuleLoader__.load({
         turn: turnSnap.turn,
         textVersion: turnSnap.textVersion,
       }
-      // 深入交谈改为塞入输入框小卡片作引子，让玩家自由补充想说的话再发送
+      // 深入交谈改为塞入输入框小卡片作引子，让玩家自由补充想说的话再发送；
+      // 若当前宿主/输入框无法插入待发行动，自动降级为直接 submitAction，避免点击无响应。
+      let stageErr = null
       if (typeof ui.stageAction === 'function') {
-        ui.stageAction({
-          gameId,
-          name: 'jianghu_action',
-          payload,
-          requestId: reqId,
-          label: deepTalk ? `💬 找${deepTalk.npc}深入交谈` : `🧭 江湖行程`,
-          details: deepTalk
-            ? `在【${node.id}】上前找「${deepTalk.npc}」深入交谈（可继续输入你想说的话）`
-            : finalLogs.join(' → '),
-        })
-        setActiveDialog(null)
-        setToast(deepTalk ? `💬 已塞入「找${deepTalk.npc}深入交谈」小卡片，可在输入框补充想说的话再发送` : '已塞入输入框小卡片，点发送即可推进')
-        return
+        try {
+          ui.stageAction({
+            gameId,
+            name: 'jianghu_action',
+            payload,
+            requestId: reqId,
+            label: deepTalk ? `💬 找${deepTalk.npc}深入交谈` : `🧭 江湖行程`,
+            details: deepTalk
+              ? `在【${node.id}】上前找「${deepTalk.npc}」深入交谈（可继续输入你想说的话）`
+              : finalLogs.join(' → '),
+          })
+          setActiveDialog(null)
+          setToast(deepTalk ? `💬 已塞入「找${deepTalk.npc}深入交谈」小卡片，可在输入框补充想说的话再发送` : '已塞入输入框小卡片，点发送即可推进')
+          return
+        } catch (err) {
+          stageErr = err
+        }
       }
       if (typeof ui.submitAction === 'function') {
         setSubmitting(true)
         try {
           await ui.submitAction({ gameId, name: 'jianghu_action', payload, requestId: reqId })
+          setActiveDialog(null)
+          setToast(deepTalk ? `💬 已直接发起与「${deepTalk.npc}」的深入交谈` : '已直接提交江湖行程')
         } catch (err) {
-          setToast(`发送失败：${err?.message || '请稍后重试'}`)
+          setToast(`发送失败：${err?.message || stageErr?.message || '请稍后重试'}`)
           setSubmitting(false)
         }
+      } else if (stageErr) {
+        setToast(`加入待发行动失败：${stageErr?.message || '请先完成当前输入后再试'}`)
       }
     }
 
@@ -1618,6 +1628,9 @@ window.__ModuleLoader__.load({
     const [uiPanel, setUiPanel] = React.useState(null)
     const [sceneMap, setSceneMap] = React.useState(null)
     const [pickedIdx, setPickedIdx] = React.useState(-1)
+    const [pickedMode, setPickedMode] = React.useState('')
+    const [panelError, setPanelError] = React.useState('')
+    const [panelBusy, setPanelBusy] = React.useState(false)
     const [turnSnap, setTurnSnap] = React.useState({ turn: myTurn, textVersion: null })
     const latestTurnRef = React.useRef(myTurn)
     const latestVersionRef = React.useRef(null)
@@ -1714,6 +1727,8 @@ window.__ModuleLoader__.load({
     }, [gameId, settled, myTurn, latest, greeting, streaming])
 
     const handlePickOption = async (opt, idx) => {
+      if (panelBusy) return
+      setPanelError('')
       const panelId = uiPanel?.id || ''
       // 战斗类选项直接 0 延迟弹出原版战斗 UI，无需先塞小卡片！
       if (opt.kind === 'challenge_enemy') {
@@ -1732,26 +1747,56 @@ window.__ModuleLoader__.load({
           })
           if (r?.activity) {
             setPickedIdx(idx)
+            setPickedMode('battle')
             openOverlay(ui, gameId, r.activity)
           }
-        } catch {}
+        } catch (err) {
+          setPanelError(`开启战斗失败：${err?.message || '请稍后重试'}`)
+        }
         return
       }
-      if (typeof ui.stageAction !== 'function') return
       const reqId = `jy_ui_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
       const payload = opt.kind === 'move'
         ? { kind: 'move', location: opt.target, panelId, turn: turnSnap.turn, textVersion: turnSnap.textVersion }
         : { kind: 'story_choice', label: opt.label, summary: opt.summary, location: opt.target || '', panelId, turn: turnSnap.turn, textVersion: turnSnap.textVersion }
       const cardLabel = `${opt.icon} ${opt.label}`
-      ui.stageAction({
-        gameId,
-        name: 'jianghu_action',
-        payload,
-        requestId: reqId,
-        label: cardLabel,
-        details: opt.summary || opt.label,
-      })
-      setPickedIdx(idx)
+      let stageErr = null
+      if (typeof ui.stageAction === 'function') {
+        try {
+          ui.stageAction({
+            gameId,
+            name: 'jianghu_action',
+            payload,
+            requestId: reqId,
+            label: cardLabel,
+            details: opt.summary || opt.label,
+          })
+          setPickedIdx(idx)
+          setPickedMode('staged')
+          return
+        } catch (err) {
+          stageErr = err
+        }
+      }
+      if (typeof ui.submitAction === 'function') {
+        setPanelBusy(true)
+        try {
+          await ui.submitAction({
+            gameId,
+            name: 'jianghu_action',
+            payload,
+            requestId: reqId,
+          })
+          setPickedIdx(idx)
+          setPickedMode('submitted')
+        } catch (err) {
+          setPanelError(`行动提交失败：${err?.message || stageErr?.message || '请稍后重试'}`)
+        } finally {
+          setPanelBusy(false)
+        }
+      } else {
+        setPanelError(`无法加入待发行动：${stageErr?.message || '当前输入框暂不支持此操作'}`)
+      }
     }
 
     const blocks = []
@@ -1817,7 +1862,11 @@ window.__ModuleLoader__.load({
           h('span', { style: { fontSize: 11, color: '#a1a1aa' } },
             uiPanel.options.every(o => o.kind === 'challenge_enemy')
               ? '点击直接进入原版武侠战斗 UI'
-              : pickedIdx >= 0 ? '✓ 已塞入输入框小卡片，可补充台词后发送' : '点击直接塞入输入框小卡片'
+              : panelBusy
+                ? '正在提交行动…'
+                : pickedIdx >= 0
+                  ? (pickedMode === 'submitted' ? '✓ 已直接提交行动，等待推进…' : '✓ 已塞入输入框小卡片，可补充台词后发送')
+                  : '点击直接塞入输入框小卡片'
           )
         ),
         h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 8 } },
@@ -1826,12 +1875,14 @@ window.__ModuleLoader__.load({
             return h('button', {
               key: idx,
               type: 'button',
+              disabled: panelBusy,
               onClick: () => handlePickOption(opt, idx),
               style: {
-                textAlign: 'left', padding: '9px 11px', borderRadius: 9, cursor: 'pointer',
+                textAlign: 'left', padding: '9px 11px', borderRadius: 9, cursor: panelBusy ? 'wait' : 'pointer',
                 background: active ? 'rgba(245,158,11,0.18)' : '#14151a',
                 border: `1px solid ${active ? '#f59e0b' : '#323542'}`,
                 color: '#f4f4f5', display: 'flex', flexDirection: 'column', gap: 3, transition: '0.15s',
+                opacity: panelBusy && !active ? 0.65 : 1,
               },
             },
               h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 } },
@@ -1841,7 +1892,14 @@ window.__ModuleLoader__.load({
               opt.summary && h('div', { style: { fontSize: 11.5, color: '#a1a1aa', lineHeight: 1.45 } }, opt.summary)
             )
           })
-        )
+        ),
+        panelError && h('div', {
+          style: {
+            marginTop: 8, padding: '6px 10px', borderRadius: 8,
+            background: 'rgba(127,29,29,0.35)', border: '1px solid #991b1b',
+            fontSize: 11.5, color: '#fca5a5',
+          },
+        }, panelError)
       ))
     } else if (settled && !greeting && !streaming && sceneMap?.currentNode) {
       // 自由探索期（无强制剧情抉择卡时）：正文下方直接嵌出原版《金庸群侠传2》场景地图 + 右上可交互人物头像 + 右下歇脚/离开按钮！
